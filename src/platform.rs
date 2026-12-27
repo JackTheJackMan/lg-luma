@@ -552,6 +552,26 @@ impl Platform {
                         let result = if webos {
                             if crate::scroll_preview::is_placeholder(&id) {
                                 Err("Scroll preview cards cannot be launched".into())
+                            } else if id == "com.woodruff.tv" {
+                                // WOODRUFF_TV_V09
+                                call(
+                                    "luna://org.webosbrew.hbchannel.service/exec",
+                                    json!({
+                                        "command": "/usr/bin/python /media/developer/woodruff/firestick/launch.py"
+                                    }),
+                                ).and_then(|reply| {
+                                    let output = reply.get("stdoutString")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if output.contains("Status: ok")
+                                        && output.contains("Switching to HDMI 2")
+                                        && output.contains("\"returnValue\":true")
+                                    {
+                                        Ok(())
+                                    } else {
+                                        Err("Woodruff TV launch not confirmed".into())
+                                    }
+                                })
                             } else if id.starts_with("luma.usb.") {
                                 usb::launch(&id)
                             } else if !valid_app_id(&id) {
@@ -878,6 +898,7 @@ pub fn can_uninstall(id: &str) -> bool {
                 | "org.webosbrew.hbchannel"
                 | "org.webosbrew.hbchannel.service"
                 | "org.webosbrew.homechooser"
+                | "com.woodruff.tv"
         )
 }
 
@@ -1322,6 +1343,12 @@ pub fn normalize_apps(raw: &Value) -> Result<Vec<App>, String> {
         let mut app = App::new(id, &title(entry.get("title").and_then(Value::as_str), id));
         app.icon = Some(app_artwork::Source::new(id, entry));
         apps.push(app);
+    }
+    // WOODRUFF_TV_V09
+    if cfg!(feature = "webos")
+        && !apps.iter().any(|a| a.id == "com.woodruff.tv")
+    {
+        apps.push(App::new("com.woodruff.tv", "Woodruff TV"));
     }
     apps.sort_by_key(|a| a.title.to_lowercase());
     Ok(apps)
