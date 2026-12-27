@@ -552,6 +552,26 @@ impl Platform {
                         let result = if webos {
                             if crate::scroll_preview::is_placeholder(&id) {
                                 Err("Scroll preview cards cannot be launched".into())
+                            } else if id == "com.woodruff.arcade" {
+                                // WOODRUFF_ARCADE_V093
+                                call(
+                                    "luna://org.webosbrew.hbchannel.service/exec",
+                                    json!({
+                                        "command": "/usr/bin/python /media/developer/woodruff/firestick/arcade.py"
+                                    }),
+                                ).and_then(|reply| {
+                                    let output = reply.get("stdoutString")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if output.contains("Status: ok")
+                                        && output.contains("Switching to HDMI 2")
+                                        && output.contains("\"returnValue\":true")
+                                    {
+                                        Ok(())
+                                    } else {
+                                        Err("Woodruff Arcade launch not confirmed".into())
+                                    }
+                                })
                             } else if id == "com.woodruff.tv" {
                                 // WOODRUFF_TV_V09
                                 call(
@@ -899,6 +919,7 @@ pub fn can_uninstall(id: &str) -> bool {
                 | "org.webosbrew.hbchannel.service"
                 | "org.webosbrew.homechooser"
                 | "com.woodruff.tv"
+                | "com.woodruff.arcade"
         )
 }
 
@@ -1349,6 +1370,12 @@ pub fn normalize_apps(raw: &Value) -> Result<Vec<App>, String> {
         && !apps.iter().any(|a| a.id == "com.woodruff.tv")
     {
         apps.push(App::new("com.woodruff.tv", "Woodruff TV"));
+    }
+    // WOODRUFF_ARCADE_V093
+    if cfg!(feature = "webos")
+        && !apps.iter().any(|a| a.id == "com.woodruff.arcade")
+    {
+        apps.push(App::new("com.woodruff.arcade", "Woodruff Arcade"));
     }
     apps.sort_by_key(|a| a.title.to_lowercase());
     Ok(apps)
