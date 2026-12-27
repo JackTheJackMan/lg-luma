@@ -760,10 +760,35 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
         return whats_new::scene(state, assets, page, indicator_from, confirming);
     }
     let mut out = Scene::new();
+
+    // Woodruff dynamic wallpaper
+    let motion = if state.preferences.reduced_motion {
+        0.
+    } else {
+        state.woodruff_focus_started
+            .map(|start| {
+                let t = (start.elapsed().as_secs_f32()
+                    / 0.18).min(1.);
+                (t * std::f32::consts::PI).sin()
+            })
+            .unwrap_or(0.)
+    };
+
+    let wallpaper_rect = if state.preferences.reduced_motion {
+        Rect::new(0., 0., 1920., 1080.)
+    } else {
+        Rect::new(
+            -12. + motion * 5.,
+            -6.75 + motion * 2.,
+            1944.,
+            1093.5,
+        )
+    };
+
     if let Some((previous, start)) = &state.previous_background {
         out.image(
             assets.background(state, previous),
-            Rect::new(0., 0., 1920., 1080.),
+            wallpaper_rect,
             0.,
             false,
         );
@@ -771,7 +796,7 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
         let alpha = t * t * (3. - 2. * t);
         out.draw.push(Draw::TintedImage(
             assets.background(state, &state.preferences.background),
-            Rect::new(0., 0., 1920., 1080.),
+            wallpaper_rect,
             0.,
             false,
             [1., 1., 1., alpha],
@@ -779,11 +804,21 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
     } else {
         out.image(
             assets.background(state, &state.preferences.background),
-            Rect::new(0., 0., 1920., 1080.),
+            wallpaper_rect,
             0.,
             false,
         );
     }
+
+    if motion > 0.001 {
+        out.draw.push(Draw::RoundedGradient(
+            Rect::new(0., 0., 1920., 1080.),
+            0.,
+            c(0xb8cde5, motion * 0.018),
+            c(0xffffff, 0.),
+        ));
+    }
+
     if state.woodruff_night > 0. {
         out.shape(
             Rect::new(0., 0., 1920., 1080.),
