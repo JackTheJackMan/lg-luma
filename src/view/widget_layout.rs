@@ -33,6 +33,33 @@ pub(super) fn home_widgets(out: &mut Scene, state: &State, assets: &Assets, now:
             if focused {
                 out.border(cell, 20., 3., WHITE);
             }
+            // WOODRUFF_AQUARIUM_V092
+            if tile.url.starts_with("http://127.0.0.1:18766/toggle/") {
+                let mode = std::fs::read_to_string(
+                    "/media/developer/woodruff/aquarium-mode"
+                ).unwrap_or_default();
+
+                let tint = match mode.trim() {
+                    "white" => WHITE,
+                    "blue" => c(0x4385ff, 1.),
+                    _ => c(0x999999, 1.),
+                };
+
+                out.icon(
+                    assets,
+                    "fish",
+                    Rect::new(
+                        cell.x + (cell.w - 64.) / 2.,
+                        cell.y + (cell.h - 64.) / 2.,
+                        64., 64.,
+                    ),
+                    tint,
+                );
+
+                out.control(target, cell, true);
+                continue;
+            }
+
             out.icon(
                 assets,
                 tile.icon(),
