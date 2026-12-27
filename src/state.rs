@@ -465,6 +465,7 @@ pub struct State {
     pub previous_background: Option<(String, Instant)>,
     pub background_fade: f32,
     pub woodruff_focus_started: Option<Instant>,
+    pub woodruff_previous_focus: Option<Target>,
     pub woodruff_night: f32,
     pub wallpapers: Vec<crate::wallpapers::Wallpaper>,
     pub deleting_wallpaper: Option<String>,
@@ -549,6 +550,7 @@ impl State {
             previous_background: None,
             background_fade: BACKGROUND_FADE,
             woodruff_focus_started: None,
+            woodruff_previous_focus: None,
             woodruff_night: 0.,
             wallpapers: vec![],
             deleting_wallpaper: None,
@@ -731,6 +733,7 @@ impl State {
             if start.elapsed().as_millis() >= 180
                 || self.preferences.reduced_motion {
                 self.woodruff_focus_started = None;
+                    self.woodruff_previous_focus = None;
             }
         }
 
@@ -1460,6 +1463,7 @@ impl State {
         }
         self.pointer = false;
         if self.focus != target {
+            self.woodruff_previous_focus = Some(self.focus.clone());
             self.woodruff_focus_started = Some(Instant::now());
         }
         self.focus = target;
