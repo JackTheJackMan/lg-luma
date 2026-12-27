@@ -914,7 +914,7 @@ impl State {
     pub fn dock_y(&self) -> f32 {
         let home_y = match self.preferences.app_drawer_style {
             // Leave 57.6px below the glass, with room for the 24px app-row peek.
-            crate::model::AppDrawerStyle::Tvos => 590.,
+            crate::model::AppDrawerStyle::Tvos => 540.,
             // Leave 48 logical pixels below the glass, including its 24px card padding.
             crate::model::AppDrawerStyle::Minimal => 853.6,
         };

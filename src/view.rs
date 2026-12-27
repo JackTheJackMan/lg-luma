@@ -206,7 +206,7 @@ pub struct Scene {
 }
 impl Scene {
     fn glass(&mut self, rect: Rect, radius: f32) {
-        self.draw.push(Draw::Glass(rect, radius, c(0x101820, 0.38)));
+        self.draw.push(Draw::Glass(rect, radius, c(0x101820, 0.68)));
     }
     fn modal_surface(&mut self, rect: Rect, radius: f32) {
         self.draw.push(Draw::RoundedGradient(
