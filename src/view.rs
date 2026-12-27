@@ -1464,7 +1464,20 @@ pub(crate) fn app_face_inset(
     out.glass(rect, radius);
     out.border(rect, radius, 1., c(0xffffff, 0.08));
     out.border(rect, radius, 1., c(0xffffff, 0.035));
-    if let Some(brand) = logo {
+    let custom_logo = format!(
+        "/media/developer/woodruff/logos/{}.png",
+        app.id
+    );
+
+    if std::path::Path::new(&custom_logo).is_file() {
+        let logo_rect = Rect::new(
+            rect.x + rect.w * 0.18,
+            rect.y + rect.h * 0.22,
+            rect.w * 0.64,
+            rect.h * 0.56,
+        );
+        out.image(custom_logo, logo_rect, 0., true);
+    } else if let Some(brand) = logo {
         let (ratio, height) = brand.artwork_size();
         let height = height * rect.h / HOME_TILE_HEIGHT;
         let mut logo_rect = Rect::new(
