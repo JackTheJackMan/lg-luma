@@ -223,7 +223,11 @@ impl Snapshot {
         let Some(widget) = widget else { return input };
         input.data = match widget.kind() {
             HomeWidget::Greeting => Data::Greeting {
-                name: p.greeting_name.clone(),
+                name: if p.greeting_name.trim().is_empty() {
+                    "Woodruffs".into()
+                } else {
+                    p.greeting_name.clone()
+                },
                 show_date: p.show_date,
             },
             HomeWidget::Weather | HomeWidget::WeatherForecast => {

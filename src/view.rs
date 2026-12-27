@@ -324,8 +324,8 @@ impl Scene {
         });
     }
     fn ring(&mut self, rect: Rect, radius: f32) {
-        self.border(rect.inset(-6.9), radius + 6.9, 3.7, c(0xffffff, 0.22));
-        self.border(rect.inset(-3.2), radius + 3.2, 2.4, c(0xffffff, 0.90));
+        self.border(rect.inset(-6.9), radius + 6.9, 3.7, c(0xffffff, 0.12));
+        self.border(rect.inset(-3.2), radius + 3.2, 2.0, c(0xffffff, 0.80));
     }
     fn shadow(&mut self, rect: Rect, radius: f32, blur: f32, y: f32, alpha: f32) {
         self.draw.push(Draw::Shadow(
@@ -1459,13 +1459,10 @@ pub(crate) fn app_face_inset(
     } else {
         c(0xffffff, 1.)
     };
-    let installed = artwork.is_some();
-    if let Some(image) = artwork {
-        out.draw.push(Draw::AppImage(image, rect, radius, [1.; 4]));
-    } else {
-        out.glass(rect, radius);
-        out.border(rect, radius, 1.5, c(0xffffff, 0.18));
-    }
+    let installed = false;
+    let radius = radius.max(24.);
+    out.glass(rect, radius);
+    out.border(rect, radius, 1., c(0xffffff, 0.12));
     out.border(rect, radius, 1., c(0xffffff, 0.063));
     if let Some(brand) = logo {
         let (ratio, height) = brand.artwork_size();
