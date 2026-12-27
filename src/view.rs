@@ -769,7 +769,7 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
             .map(|start| {
                 let t = (start.elapsed().as_secs_f32()
                     / 0.18).min(1.);
-                (t * std::f32::consts::PI).sin()
+                (t * std::f32::consts::PI).sin().powi(2)
             })
             .unwrap_or(0.)
     };
@@ -778,8 +778,8 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
         Rect::new(0., 0., 1920., 1080.)
     } else {
         Rect::new(
-            -12. + motion * 5.,
-            -6.75 + motion * 2.,
+            -12. + motion * 0.75,
+            -6.75 + motion * 0.3,
             1944.,
             1093.5,
         )
@@ -814,7 +814,7 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
         out.draw.push(Draw::RoundedGradient(
             Rect::new(0., 0., 1920., 1080.),
             0.,
-            c(0xb8cde5, motion * 0.018),
+            c(0xb8cde5, 0.),
             c(0xffffff, 0.),
         ));
     }
