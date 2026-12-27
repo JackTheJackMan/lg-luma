@@ -206,7 +206,7 @@ pub struct Scene {
 }
 impl Scene {
     fn glass(&mut self, rect: Rect, radius: f32) {
-        self.draw.push(Draw::Glass(rect, radius, c(0xB8D5F5, 0.18)));
+        self.draw.push(Draw::Glass(rect, radius, c(0x101820, 0.38)));
     }
     fn modal_surface(&mut self, rect: Rect, radius: f32) {
         self.draw.push(Draw::RoundedGradient(
@@ -324,8 +324,8 @@ impl Scene {
         });
     }
     fn ring(&mut self, rect: Rect, radius: f32) {
-        self.border(rect.inset(-6.9), radius + 6.9, 3.7, c(0xffffff, 0.12));
-        self.border(rect.inset(-3.2), radius + 3.2, 2.0, c(0xffffff, 0.80));
+        self.border(rect.inset(-6.9), radius + 6.9, 3.7, c(0xffffff, 0.08));
+        self.border(rect.inset(-3.2), radius + 3.2, 1.8, c(0xe4efff, 0.85));
     }
     fn shadow(&mut self, rect: Rect, radius: f32, blur: f32, y: f32, alpha: f32) {
         self.draw.push(Draw::Shadow(
@@ -1460,10 +1460,10 @@ pub(crate) fn app_face_inset(
         c(0xffffff, 1.)
     };
     let installed = false;
-    let radius = radius.max(24.);
+    let radius = radius.max(28.);
     out.glass(rect, radius);
-    out.border(rect, radius, 1., c(0xffffff, 0.12));
-    out.border(rect, radius, 1., c(0xffffff, 0.063));
+    out.border(rect, radius, 1., c(0xffffff, 0.08));
+    out.border(rect, radius, 1., c(0xffffff, 0.035));
     if let Some(brand) = logo {
         let (ratio, height) = brand.artwork_size();
         let height = height * rect.h / HOME_TILE_HEIGHT;
