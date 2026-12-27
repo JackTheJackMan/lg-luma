@@ -464,6 +464,8 @@ pub struct State {
     pub pressed: Option<Target>,
     pub previous_background: Option<(String, Instant)>,
     pub background_fade: f32,
+    pub woodruff_focus_started: Option<Instant>,
+    pub woodruff_night: f32,
     pub wallpapers: Vec<crate::wallpapers::Wallpaper>,
     pub deleting_wallpaper: Option<String>,
     pub wallpaper_upload: Option<Result<crate::wallpapers::Session, String>>,
@@ -546,6 +548,8 @@ impl State {
             pressed: None,
             previous_background: None,
             background_fade: BACKGROUND_FADE,
+            woodruff_focus_started: None,
+            woodruff_night: 0.,
             wallpapers: vec![],
             deleting_wallpaper: None,
             wallpaper_upload: None,
@@ -722,6 +726,30 @@ impl State {
             .min(0.05);
         self.drawer_updated = now;
         self.animate_input_status(dt);
+        if let Some(start) = self.woodruff_focus_started {
+            self.dirty = true;
+            if start.elapsed().as_millis() >= 180
+                || self.preferences.reduced_motion {
+                self.woodruff_focus_started = None;
+            }
+        }
+
+        let hour = time::OffsetDateTime::now_local()
+            .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+            .hour();
+        let night_goal: f32 =
+            if hour >= 19 || hour < 7 { 0.28 } else { 0. };
+        if self.woodruff_night != night_goal {
+            let step = dt * 0.28 / 1.5;
+            self.woodruff_night = if self.preferences.reduced_motion {
+                night_goal
+            } else if self.woodruff_night < night_goal {
+                (self.woodruff_night + step).min(night_goal)
+            } else {
+                (self.woodruff_night - step).max(night_goal)
+            };
+            self.dirty = true;
+        }
         if self.drawer_visibility != goal {
             self.drawer_visibility = if self.preferences.reduced_motion {
                 goal
@@ -832,6 +860,7 @@ impl State {
                 && self.input_status_visibility.iter().any(|(id, value)| {
                     *value != if self.input_status_active(id) { 1. } else { 0. }
                 }))
+            || self.woodruff_focus_started.is_some()
             || self.previous_background.is_some()
             || self.panel_started.is_some()
             || (!self.preferences.reduced_motion
@@ -1430,6 +1459,9 @@ impl State {
             self.widget_position_cell = cell;
         }
         self.pointer = false;
+        if self.focus != target {
+            self.woodruff_focus_started = Some(Instant::now());
+        }
         self.focus = target;
         self.reveal_focus(controls);
         if let Target::Sidebar(section) = self.focus {
@@ -1572,7 +1604,7 @@ impl State {
             self.previous_background = None;
         } else {
             self.previous_background = Some((self.preferences.background.clone(), Instant::now()));
-            self.background_fade = CYCLE_FADE;
+            self.background_fade = 1.5;
         }
         self.preferences.background = id;
         self.dirty = true;
@@ -4252,7 +4284,7 @@ impl State {
     fn use_background(&mut self, id: String) {
         if !self.preferences.reduced_motion && self.preferences.background != id {
             self.previous_background = Some((self.preferences.background.clone(), Instant::now()));
-            self.background_fade = BACKGROUND_FADE;
+            self.background_fade = 1.5;
         }
         self.preferences.background = id;
         self.preferences.wallpaper_changed = unix_now();

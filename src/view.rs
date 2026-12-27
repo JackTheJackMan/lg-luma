@@ -206,7 +206,7 @@ pub struct Scene {
 }
 impl Scene {
     fn glass(&mut self, rect: Rect, radius: f32) {
-        self.draw.push(Draw::Glass(rect, radius, c(0x101820, 0.68)));
+        self.draw.push(Draw::Glass(rect, radius, c(0x10151c, 0.85)));
     }
     fn modal_surface(&mut self, rect: Rect, radius: f32) {
         self.draw.push(Draw::RoundedGradient(
@@ -324,8 +324,12 @@ impl Scene {
         });
     }
     fn ring(&mut self, rect: Rect, radius: f32) {
-        self.border(rect.inset(-6.9), radius + 6.9, 3.7, c(0xffffff, 0.08));
-        self.border(rect.inset(-3.2), radius + 3.2, 1.8, c(0xe4efff, 0.85));
+        self.draw.push(Draw::Shadow(
+            rect.inset(-3.), radius + 3., 14.,
+            c(0xc9dfff, 0.16),
+        ));
+        self.border(rect.inset(-6.9), radius + 6.9, 2.4, c(0xffffff, 0.06));
+        self.border(rect.inset(-3.2), radius + 3.2, 1.8, c(0xe4efff, 0.65));
     }
     fn shadow(&mut self, rect: Rect, radius: f32, blur: f32, y: f32, alpha: f32) {
         self.draw.push(Draw::Shadow(
@@ -763,7 +767,8 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
             0.,
             false,
         );
-        let alpha = (start.elapsed().as_secs_f32() / state.background_fade).min(1.);
+        let t = (start.elapsed().as_secs_f32() / state.background_fade).min(1.);
+        let alpha = t * t * (3. - 2. * t);
         out.draw.push(Draw::TintedImage(
             assets.background(state, &state.preferences.background),
             Rect::new(0., 0., 1920., 1080.),
@@ -777,6 +782,13 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
             Rect::new(0., 0., 1920., 1080.),
             0.,
             false,
+        );
+    }
+    if state.woodruff_night > 0. {
+        out.shape(
+            Rect::new(0., 0., 1920., 1080.),
+            0.,
+            c(0x000000, state.woodruff_night),
         );
     }
     let viewport = state.content_viewport();
@@ -1258,6 +1270,20 @@ fn tile(
     }
     let start = out.draw.len();
     let focused = state.focus == target;
+    let zoom = if focused && !state.preferences.reduced_motion {
+        let t = state.woodruff_focus_started
+            .map(|start| (start.elapsed().as_secs_f32() / 0.18).min(1.))
+            .unwrap_or(1.);
+        0.05 * (1. - (1. - t).powi(3))
+    } else {
+        0.
+    };
+    let rect = Rect::new(
+        rect.x - rect.w * zoom / 2.,
+        rect.y - rect.h * zoom / 2.,
+        rect.w * (1. + zoom),
+        rect.h * (1. + zoom),
+    );
     out.shadow(
         rect,
         APP_CARD_RADIUS,
@@ -1471,10 +1497,10 @@ pub(crate) fn app_face_inset(
 
     if std::path::Path::new(&custom_logo).is_file() {
         let logo_rect = Rect::new(
-            rect.x + rect.w * 0.18,
-            rect.y + rect.h * 0.22,
-            rect.w * 0.64,
-            rect.h * 0.56,
+            rect.x + rect.w * 0.20,
+            rect.y + rect.h * 0.25,
+            rect.w * 0.60,
+            rect.h * 0.50,
         );
         out.image(custom_logo, logo_rect, 0., true);
     } else if let Some(brand) = logo {
