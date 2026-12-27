@@ -654,7 +654,7 @@ impl Default for Preferences {
             ui_sounds: false,
             show_seconds: false,
             show_greeting: true,
-            greeting_name: String::new(),
+            greeting_name: "Woodruffs".into(),
             show_date: true,
             date_format: DateFormat::default(),
             input_modes: BTreeMap::new(),
