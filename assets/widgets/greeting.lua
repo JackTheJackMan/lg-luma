@@ -11,7 +11,7 @@ return {
         end
         table.insert(lines, ui.row {
             center = true,
-            ui.text(ctx.data.greeting, {size=90.4, weight=500, tracking=-0.065,
+            ui.text(ctx.data.greeting, {size=58.0, weight=500, tracking=-0.065,
                 leading=1.05, min=8})
         })
         return ui.column(lines)

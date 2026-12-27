@@ -1339,6 +1339,9 @@ impl State {
         }
         if let Target::App(id) = &self.focus
             && !self.apps().iter().any(|app| &app.id == id)
+            && !(self.page == Page::Home
+                && self.preferences.app_drawer_style == crate::model::AppDrawerStyle::Tvos
+                && self.drawer_apps().iter().take(APPS_COLUMNS).any(|app| &app.id == id))
         {
             self.focus = self.first_content();
         }
@@ -2604,6 +2607,40 @@ impl State {
                 }
                 return vec![];
             }
+            if self.page == Page::Home
+                && self.preferences.app_drawer_style == crate::model::AppDrawerStyle::Tvos
+                && let Target::App(id) = &self.focus
+            {
+                let dock = self.dock_apps();
+                let drawer = self.drawer_apps();
+                let preview: Vec<_> = drawer.iter().take(APPS_COLUMNS).collect();
+
+                if let Some(index) = dock.iter().position(|app| &app.id == id) {
+                    if matches!(direction, Direction::Down) && !preview.is_empty() {
+                        let target = Target::App(preview[index.min(preview.len() - 1)].id.clone());
+                        self.focus(target, controls);
+                        return vec![];
+                    }
+                } else if let Some(index) = preview.iter().position(|app| &app.id == id) {
+                    let target = match direction {
+                        Direction::Left => Target::App(preview[(index + preview.len() - 1) % preview.len()].id.clone()),
+                        Direction::Right => Target::App(preview[(index + 1) % preview.len()].id.clone()),
+                        Direction::Up if !dock.is_empty() => Target::App(dock[index.min(dock.len() - 1)].id.clone()),
+                        Direction::Down => {
+                            let target = drawer.get(index + APPS_COLUMNS)
+                                .map(|app| Target::App(app.id.clone()))
+                                .unwrap_or_else(|| self.focus.clone());
+                            self.open(1);
+                            self.focus = target;
+                            return vec![];
+                        }
+                        _ => self.focus.clone(),
+                    };
+                    self.focus(target, controls);
+                    return vec![];
+                }
+            }
+
             if self.page == Page::Home
                 && let Target::App(id) = &self.focus
             {

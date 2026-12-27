@@ -1463,12 +1463,8 @@ pub(crate) fn app_face_inset(
     if let Some(image) = artwork {
         out.draw.push(Draw::AppImage(image, rect, radius, [1.; 4]));
     } else {
-        out.image(
-            assets.path(format!("surfaces/{}.png", app.brand)),
-            rect,
-            radius,
-            false,
-        );
+        out.glass(rect, radius);
+        out.border(rect, radius, 1.5, c(0xffffff, 0.18));
     }
     out.border(rect, radius, 1., c(0xffffff, 0.063));
     if let Some(brand) = logo {
@@ -1619,8 +1615,10 @@ fn home(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
         if !peek {
             out.fade(start, state.drawer_content_alpha(), 1.);
         }
-        // The Home peek is decorative, including while the drawer settles closed.
-        out.controls.truncate(controls);
+        // Enable interaction with the settled Home preview.
+        if !peek || state.drawer_visibility > 0. {
+            out.controls.truncate(controls);
+        }
     }
     favorites_dock(out, state, assets);
 }
@@ -1679,8 +1677,10 @@ fn favorites_dock(out: &mut Scene, state: &State, assets: &Assets) {
     let dock = Rect::new(card.x, dock_y - 24., card.w, dock_height + 48.);
     // The card extends beyond the content viewport; clip only its scrolling contents.
     out.draw.push(Draw::Clip(None));
-    out.shadow(dock, 40., 38., 12., 0.22);
-    out.glass(dock, 40.);
+    if state.preferences.app_drawer_style != crate::model::AppDrawerStyle::Tvos {
+        out.shadow(dock, 40., 38., 12., 0.22);
+        out.glass(dock, 40.);
+    }
     if state.loading && state.inventory.apps.is_empty() {
         for index in 0..6 {
             out.shape(
@@ -1837,7 +1837,11 @@ fn library_grid(out: &mut Scene, state: &State, assets: &Assets) {
             cards.push((start, out.draw.len(), focused));
             // Reveal/scroll against the final layout, not the moving presentation.
             if let Some(control) = out.controls.last_mut() {
-                control.rect.y = y - s;
+                control.rect.y = if state.page == Page::Home {
+                    y - s + offset
+                } else {
+                    y - s
+                };
             }
         }
         y += row_height
