@@ -6178,30 +6178,51 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
         button(out, Target::CloseDialog, "Close", Rect::new(1670., 224., 124., 74.), false);
     }
 
-    // Large, TV-readable horizontal cards preserve artwork and allow three
-    // results per row. The same renderer is used for the live typing preview.
+    // Scrollable category rails share one renderer with the typing preview.
+    // The full result view fits four artwork cards; the preview keeps three.
     let card = |out: &mut Scene, index: usize, column: usize, top: f32, height: f32, preview: bool| {
         let item = &search.rows[index];
-        let rect = Rect::new(126. + column as f32 * 560., top, 538., height);
+        let (step, width) = if preview { (560., 538.) } else { (419., 411.) };
+        let rect = Rect::new(126. + column as f32 * step, top, width, height);
         let target = Target::SearchItem(index);
         let focused = state.focus == target;
         out.glass(rect, 22.);
-        let image = Rect::new(rect.x + 10., rect.y + 10., 134., rect.h - 20.);
+        let image = Rect::new(rect.x + 10., rect.y + 10., if preview { 134. } else { 142. }, rect.h - 20.);
         if let Some(art) = &item.artwork {
             out.draw.push(Draw::AppImage(art.clone(), image, 15., WHITE));
         } else {
             out.draw.push(Draw::RoundedGradient(image, 15., c(0x344961, 1.), c(0x192331, 1.)));
-            out.icon(assets, "search", Rect::new(image.x + 45., image.y + (image.h-44.)/2., 44., 44.), c(0xd8e9ff, 0.7));
+            out.icon(assets, "search", Rect::new(image.x + (image.w-44.)/2., image.y + (image.h-44.)/2., 44., 44.), c(0xd8e9ff, 0.7));
         }
-        let text_x = rect.x + 158.;
-        let text_w = rect.w - 174.;
+        let text_x = image.x + image.w + 14.;
+        let text_w = rect.x + rect.w - text_x - 12.;
         if preview {
             out.text(CATEGORIES[item.category], Rect::new(text_x, rect.y + 16., text_w, 28.), text(20., 550, 0.), c(0xb9cce0, 1.), false);
         }
-        let (title, style) = assets.fit_line(&item.title, text(27., 550, -0.02), text_w, 17.);
-        out.text(title, Rect::new(text_x, rect.y + if preview { 56. } else { 42. }, text_w, 44.), style, WHITE, false);
-        let (sub, style) = assets.fit_line(&item.detail, text(21., 400, 0.), text_w, 15.);
-        out.text(sub, Rect::new(text_x, rect.y + if preview { 106. } else { 99. }, text_w, 36.), style, c(0xb9cce0, 1.), false);
+        // Preserve readable titles rather than squeezing long names into one
+        // small line. The selected card's complete title is in the footer.
+        let title_style = text(27., 550, -0.02);
+        let mut split = 0;
+        if !preview && assets.width(&item.title, title_style) > text_w {
+            for (at, ch) in item.title.char_indices() {
+                if ch.is_whitespace() && at > 0 {
+                    if assets.width(&item.title[..at], title_style) > text_w { break; }
+                    split = at;
+                }
+            }
+        }
+        let (first, rest) = if split > 0 {
+            (&item.title[..split], item.title[split..].trim_start())
+        } else { (item.title.as_str(), "") };
+        let y = rect.y + if preview { 56. } else { 32. };
+        let (title, style) = assets.fit_line(first, title_style, text_w, 19.);
+        out.text(title, Rect::new(text_x, y, text_w, 40.), style, WHITE, false);
+        if !rest.is_empty() {
+            let (line, style) = assets.fit_line(rest, title_style, text_w, 19.);
+            out.text(line, Rect::new(text_x, y+36., text_w, 40.), style, WHITE, false);
+        }
+        let (sub, style) = assets.fit_line(&item.detail, text(21., 400, 0.), text_w, 16.);
+        out.text(sub, Rect::new(text_x, rect.y + if preview { 106. } else { 118. }, text_w, 36.), style, c(0xb9cce0, 1.), false);
         if focused { out.ring(rect, 22.); }
         out.control(target, rect, false);
     };
@@ -6240,8 +6261,18 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
     for (row, group) in groups.iter().skip(search.page).take(VIEW_ROWS).enumerate() {
         let y = top + row as f32 * stride;
         let label = if detail { "Episodes" } else { CATEGORIES[search.rows[group[0]].category] };
-        out.text(label, Rect::new(126., y, 1668., 36.), text(25., 550, -0.02), WHITE, false);
-        for (col,&index) in group.iter().enumerate() { card(out,index,col,y+40.,height,false); }
+        out.text(label, Rect::new(126., y, 1200., 36.), text(25., 550, -0.02), WHITE, false);
+        let offset = search.rail_offset(group);
+        let visible = search.rail_window(group);
+        let end = offset + visible.len();
+        let hint = if visible.len() == group.len() {
+            format!("{} results", group.len())
+        } else {
+            format!("{}{}–{} of {}{}", if offset > 0 { "‹  " } else { "" },
+                offset+1, end, group.len(), if end < group.len() { "  ›" } else { "" })
+        };
+        out.text(hint, Rect::new(1390., y, 404., 36.), text(22., 500, 0.), c(0xb9cce0, 1.), true);
+        for (col,&index) in visible.iter().enumerate() { card(out,index,col,y+40.,height,false); }
     }
 
     let footer = if let Target::SearchItem(i) = &state.focus {
@@ -6250,8 +6281,8 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
     let (footer, style) = assets.fit_line(&footer, text(23., 400, 0.), 1350., 18.);
     out.text(footer, Rect::new(126., 895., 1350., 55.), style, c(0xd0ddeb, 1.), false);
     if search.page + VIEW_ROWS < groups.len() {
-        out.text("↓ More results", Rect::new(1510., 900., 284., 40.), text(22., 500, 0.), WHITE, true);
+        out.text("↓ More categories", Rect::new(1510., 900., 284., 40.), text(22., 500, 0.), WHITE, true);
     } else if search.page > 0 {
-        out.text("↑ More results", Rect::new(1510., 900., 284., 40.), text(22., 500, 0.), WHITE, true);
+        out.text("↑ More categories", Rect::new(1510., 900., 284., 40.), text(22., 500, 0.), WHITE, true);
     }
 }

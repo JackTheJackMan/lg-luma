@@ -4,7 +4,8 @@ use std::{io::Read, sync::{Arc, Mutex, OnceLock, mpsc}, time::{Duration, Instant
 use crate::app_artwork::Artwork;
 
 pub const CATEGORIES: [&str; 7] = ["Movies", "Series", "Live TV", "On now", "Upcoming", "Sport", "Arcade"];
-const GROUP_SIZE: usize = 3;
+const PREVIEW_SIZE: usize = 3;
+pub const RAIL_SIZE: usize = 4;
 pub const VIEW_ROWS: usize = 2;
 const TYPE_DELAY: Duration = Duration::from_millis(450);
 const BASE: &str = "http://192.168.1.235:8765";
@@ -68,9 +69,11 @@ pub struct Search {
     pub keyboard: Option<Keyboard>,
     pub rows: Vec<Item>,
     pub page: usize,
+    offsets: [usize; CATEGORIES.len()],
     pub detail: Option<String>,
     previous_rows: Vec<Item>,
     previous_page: usize,
+    previous_offsets: [usize; CATEGORIES.len()],
     pub season: Option<u64>,
     pub confirm: Option<Item>,
     pub busy: bool,
@@ -86,8 +89,8 @@ pub struct Search {
 impl Default for Search {
     fn default() -> Self {
         Self { query: String::new(), draft: String::new(), code: String::new(), verified: false,
-            keyboard: None, rows: vec![], page: 0, detail: None,
-            previous_rows: vec![], previous_page: 0, season: None, confirm: None, busy: false, launching: false,
+            keyboard: None, rows: vec![], page: 0, offsets: [0; CATEGORIES.len()], detail: None,
+            previous_rows: vec![], previous_page: 0, previous_offsets: [0; CATEGORIES.len()], season: None, confirm: None, busy: false, launching: false,
             status: String::new(), rx: None, refreshed: Instant::now(), retry_after: None, pending_query: None, discard_search: false, partial_ready: false }
     }
 }
@@ -153,7 +156,7 @@ impl Search {
         self.season = None;
         self.confirm = None;
         self.rows.clear();
-        self.page = 0;
+        self.reset_scroll();
         // A running network search is allowed to finish, but its results cannot
         // overwrite newer input. Artwork work can be discarded immediately.
         self.discard_search = self.busy;
@@ -172,7 +175,7 @@ impl Search {
         self.season = None;
         self.confirm = None;
         self.rows.clear();
-        self.page = 0;
+        self.reset_scroll();
         self.rx = None;
         self.busy = false;
         if self.query.is_empty() {
@@ -202,8 +205,9 @@ impl Search {
                 self.detail = Some(item.title.clone());
                 self.previous_rows = std::mem::take(&mut self.rows);
                 self.previous_page = self.page;
+                self.previous_offsets = self.offsets;
                 self.season = None;
-                self.page = 0;
+                self.reset_scroll();
                 self.start(Job::Episodes(id.clone()));
             }
             Action::Unavailable => self.status = "No matching broadcast channel is available.".into(),
@@ -236,6 +240,7 @@ impl Search {
             self.rows = std::mem::take(&mut self.previous_rows);
             self.season = None;
             self.page = self.previous_page;
+            self.offsets = self.previous_offsets;
             self.status = format!("{} results", self.rows.len());
             self.load_artwork();
             return true;
@@ -256,13 +261,33 @@ impl Search {
             self.season.is_none_or(|s| matches!(&row.action, Action::Play { season, .. } if *season == s))
         }).map(|(i, _)| i).collect()
     }
-    /// Each row belongs to one category. Interleave category rows so the
-    /// first results from every source appear before long tails of movies.
+    /// One horizontal rail per category (or per selected season).
     pub fn groups(&self) -> Vec<Vec<usize>> {
         result_groups(&self.rows, &self.visible(), self.detail.is_some())
     }
+    fn reset_scroll(&mut self) {
+        self.page = 0;
+        self.offsets = [0; CATEGORIES.len()];
+    }
+    pub fn set_season(&mut self, season: u64) {
+        if self.season != Some(season) {
+            self.season = Some(season);
+            self.reset_scroll();
+            self.load_artwork();
+        }
+    }
+    pub fn rail_offset(&self, group: &[usize]) -> usize {
+        group.first().map_or(0, |&i| {
+            self.offsets[self.rows[i].category].min(group.len().saturating_sub(RAIL_SIZE))
+        })
+    }
+    pub fn rail_window<'a>(&self, group: &'a [usize]) -> &'a [usize] {
+        let start = self.rail_offset(group);
+        &group[start..(start + RAIL_SIZE).min(group.len())]
+    }
     pub fn window(&self) -> Vec<Vec<usize>> {
-        self.groups().into_iter().skip(self.page).take(VIEW_ROWS).collect()
+        self.groups().into_iter().skip(self.page).take(VIEW_ROWS)
+            .map(|group| self.rail_window(&group).to_vec()).collect()
     }
     pub fn preview(&self) -> Vec<usize> {
         let groups = self.groups();
@@ -276,37 +301,55 @@ impl Search {
                     picked.push(first);
                 }
             }
-            if picked.len() == GROUP_SIZE { return picked; }
+            if picked.len() == PREVIEW_SIZE { return picked; }
         }
         for i in groups.into_iter().flatten() {
             if !picked.contains(&i) { picked.push(i); }
-            if picked.len() == GROUP_SIZE { break; }
+            if picked.len() == PREVIEW_SIZE { break; }
         }
         picked
     }
-    /// Remote D-pad vertical navigation scrolls the viewport, not a page button.
+    /// Left/right stays within a single category, advancing one card at a
+    /// time. Each category remembers its own horizontal position.
+    pub fn move_horizontal(&mut self, current: usize, right: bool) -> Option<usize> {
+        let groups = self.groups();
+        let group = groups.iter().find(|g| g.contains(&current))?;
+        let column = group.iter().position(|&i| i == current)?;
+        let next = if right { column.checked_add(1)? } else { column.checked_sub(1)? };
+        let target = *group.get(next)?;
+        self.ensure_visible(target);
+        Some(target)
+    }
+    /// Up/down moves between rails, preserving the visible card column.
     pub fn move_result(&mut self, current: usize, down: bool) -> Option<usize> {
         let groups = self.groups();
         let (row, column) = groups.iter().enumerate().find_map(|(r,g)| {
             g.iter().position(|&i| i == current).map(|c| (r,c))
         })?;
+        let column = column.saturating_sub(self.rail_offset(&groups[row]));
         let next = if down { row.checked_add(1)? } else { row.checked_sub(1)? };
-        let group = groups.get(next)?;
-        let target = *group.get(column.min(group.len().saturating_sub(1)))?;
-        let old_page = self.page;
-        if next < self.page { self.page = next; }
-        else if next >= self.page + VIEW_ROWS { self.page = next + 1 - VIEW_ROWS; }
-        if old_page != self.page { self.load_artwork(); }
+        let window = self.rail_window(groups.get(next)?);
+        let target = *window.get(column.min(window.len().saturating_sub(1)))?;
+        self.ensure_visible(target);
         Some(target)
     }
     pub fn ensure_visible(&mut self, current: usize) -> bool {
         if self.keyboard == Some(Keyboard::Query) { return self.preview().contains(&current); }
         let groups = self.groups();
-        let Some(row) = groups.iter().position(|g| g.contains(&current)) else { return false; };
+        let Some((row, column)) = groups.iter().enumerate().find_map(|(r,g)| {
+            g.iter().position(|&i| i == current).map(|c| (r,c))
+        }) else { return false; };
+        let group = &groups[row];
+        let category = self.rows[current].category;
         let old_page = self.page;
+        let old_offset = self.offsets[category];
+        let mut offset = self.rail_offset(group);
+        if column < offset { offset = column; }
+        else if column >= offset + RAIL_SIZE { offset = column + 1 - RAIL_SIZE; }
+        self.offsets[category] = offset.min(group.len().saturating_sub(RAIL_SIZE));
         if row < self.page { self.page = row; }
         else if row >= self.page + VIEW_ROWS { self.page = row + 1 - VIEW_ROWS; }
-        if old_page != self.page { self.load_artwork(); }
+        if old_page != self.page || old_offset != self.offsets[category] { self.load_artwork(); }
         true
     }
     fn load_artwork(&mut self) {
@@ -436,22 +479,14 @@ impl Search {
 }
 
 fn result_groups(rows: &[Item], visible: &[usize], episode_detail: bool) -> Vec<Vec<usize>> {
-    if episode_detail { return visible.chunks(GROUP_SIZE).map(|g| g.to_vec()).collect(); }
+    if episode_detail {
+        return if visible.is_empty() { vec![] } else { vec![visible.to_vec()] };
+    }
     let mut buckets: [Vec<usize>; CATEGORIES.len()] = std::array::from_fn(|_| Vec::new());
     for &i in visible {
         if let Some(bucket) = buckets.get_mut(rows[i].category) { bucket.push(i); }
     }
-    let rounds = buckets.iter().map(|b| b.len().div_ceil(GROUP_SIZE)).max().unwrap_or(0);
-    let mut groups = Vec::new();
-    for round in 0..rounds {
-        for bucket in &buckets {
-            let start = round * GROUP_SIZE;
-            if start < bucket.len() {
-                groups.push(bucket[start..(start + GROUP_SIZE).min(bucket.len())].to_vec());
-            }
-        }
-    }
-    groups
+    buckets.into_iter().filter(|bucket| !bucket.is_empty()).collect()
 }
 
 fn agent(seconds: u64) -> ureq::Agent {
@@ -810,12 +845,82 @@ mod tests {
         }
         search.rows.push(Item::new(1,"Series".into(),String::new(),Action::Series("s".into()),String::new()));
         search.rows.push(game(&format!("{ROOT}SNES/Example.sfc")).unwrap());
-        assert_eq!(search.groups(),vec![vec![0,1,2],vec![7],vec![8],vec![3,4,5],vec![6]]);
+        assert_eq!(search.groups(),vec![vec![0,1,2,3,4,5,6],vec![7],vec![8]]);
         assert_eq!(search.preview(),vec![0,7,8]);
+        assert_eq!(search.window(),vec![vec![0,1,2,3],vec![7]]);
+        assert_eq!(search.move_horizontal(3,true),Some(4));
+        assert_eq!(search.window()[0],vec![1,2,3,4]);
+        assert_eq!(search.move_horizontal(4,true),Some(5));
+        assert_eq!(search.move_horizontal(5,true),Some(6));
+        assert_eq!(search.move_horizontal(6,true),None);
+        assert_eq!(search.window()[0],vec![3,4,5,6]);
+        assert_eq!(search.move_result(6,true),Some(7));
         assert_eq!(search.move_result(7,true),Some(8));
         assert_eq!(search.page,1);
         assert!(matches!(&search.rows[8].action,Action::Game { .. }));
         assert_eq!(search.move_result(8,false),Some(7));
+        assert_eq!(search.move_result(7,false),Some(3));
+        assert_eq!(search.window()[0],vec![3,4,5,6]);
+        assert_eq!(search.move_horizontal(3,false),Some(2));
+        assert_eq!(search.window()[0],vec![2,3,4,5]);
+        // A new query must not start halfway through a category.
+        search.queue_query("new".into());
+        assert_eq!(search.page,0);
+        assert_eq!(search.offsets,[0; CATEGORIES.len()]);
+    }
+    #[test] fn remote_dpad_scrolls_each_rail_without_crossing_edges() {
+        use crate::state::{Direction, Overlay, State, Target};
+        let mut state = State::new(crate::model::Preferences::default());
+        state.overlay = Some(Overlay::UniversalSearch);
+        for category in 0..=1 {
+            for n in 0..6 {
+                state.universal.rows.push(Item::new(category,format!("Result {n}"),String::new(),
+                    play(format!("{category}-{n}")),String::new()));
+            }
+        }
+        state.focus = Target::SearchItem(3);
+        state.direction(Direction::Right,&[]);
+        assert_eq!(state.focus,Target::SearchItem(4));
+        assert_eq!(state.universal.window()[0],vec![1,2,3,4]);
+        state.direction(Direction::Right,&[]);
+        state.direction(Direction::Right,&[]);
+        assert_eq!(state.focus,Target::SearchItem(5));
+        state.direction(Direction::Down,&[]);
+        assert_eq!(state.focus,Target::SearchItem(9));
+        state.direction(Direction::Right,&[]);
+        assert_eq!(state.focus,Target::SearchItem(10));
+        assert_eq!(state.universal.window()[1],vec![7,8,9,10]);
+        state.direction(Direction::Up,&[]);
+        assert_eq!(state.focus,Target::SearchItem(5));
+        assert_eq!(state.universal.window()[0],vec![2,3,4,5]);
+        state.direction(Direction::Left,&[]);
+        assert_eq!(state.focus,Target::SearchItem(4));
+    }
+    #[test] fn episode_rail_resets_on_season_change_and_restores_search() {
+        let mut search = Search::default();
+        for n in 0..6 {
+            search.rows.push(Item::new(1,format!("Series {n}"),String::new(),Action::Series(n.to_string()),String::new()));
+        }
+        assert!(search.ensure_visible(5));
+        search.previous_page = search.page;
+        search.previous_offsets = search.offsets;
+        search.previous_rows = std::mem::take(&mut search.rows);
+        search.detail = Some("Series 5".into());
+        search.reset_scroll();
+        for season in 1..=2 {
+            for episode in 1..=6 {
+                search.rows.push(Item::new(1,format!("Episode {episode}"),String::new(),
+                    Action::Play { id: "series".into(), season, episode },String::new()));
+            }
+        }
+        search.set_season(1);
+        assert_eq!(search.groups(),vec![vec![0,1,2,3,4,5]]);
+        assert_eq!(search.move_horizontal(3,true),Some(4));
+        assert_eq!(search.window()[0],vec![1,2,3,4]);
+        search.set_season(2);
+        assert_eq!(search.window()[0],vec![6,7,8,9]);
+        assert!(search.back());
+        assert_eq!(search.window()[0],vec![2,3,4,5]);
     }
     #[test] fn typed_query_debounces_and_clear_discards_results() {
         let mut search = Search::default();

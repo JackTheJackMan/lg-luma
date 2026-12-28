@@ -2376,14 +2376,25 @@ impl State {
         if matches!(self.overlay, Some(Overlay::UniversalSearch)) {
             if self.universal.launching { return vec![]; }
             if self.universal.keyboard.is_none() && self.universal.confirm.is_none()
-                && matches!(direction, Direction::Up | Direction::Down)
                 && let Target::SearchItem(index) = &self.focus
-                && let Some(next) = self.universal.move_result(*index, matches!(direction, Direction::Down))
             {
-                self.focus = Target::SearchItem(next);
-                self.pointer = false;
-                self.dirty = true;
-                return vec![];
+                let index = *index;
+                let horizontal = matches!(direction, Direction::Left | Direction::Right);
+                let right = matches!(direction, Direction::Right) != self.layout_rtl();
+                let next = if horizontal {
+                    self.universal.move_horizontal(index, right)
+                } else {
+                    self.universal.move_result(index, matches!(direction, Direction::Down))
+                };
+                if let Some(next) = next {
+                    self.focus = Target::SearchItem(next);
+                }
+                // Do not jump to a different rail at its left or right edge.
+                if horizontal || next.is_some() {
+                    self.pointer = false;
+                    self.dirty = true;
+                    return vec![];
+                }
             }
         }
         let screen_direction = direction;
@@ -4690,8 +4701,7 @@ impl State {
                         if !seasons.is_empty() {
                             let index = seasons.iter().position(|s| Some(*s) == self.universal.season).unwrap_or(0);
                             let next = (index as i32 + delta).clamp(0, seasons.len() as i32 - 1) as usize;
-                            self.universal.season = Some(seasons[next]);
-                            self.universal.page = 0;
+                            self.universal.set_season(seasons[next]);
                         }
                     }
                     Target::CloseDialog => return self.back(),
