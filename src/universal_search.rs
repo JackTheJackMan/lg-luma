@@ -464,7 +464,7 @@ fn hdmi() -> Result<(), Failure> {
 }
 fn quote(s: &str) -> String { format!("'{}'",s.replace('\'',"'\\''")) }
 fn adb(command: &str) -> Result<String, Failure> {
-    let shell = format!("a=$(command -v adb 2>/dev/null); [ -x \"$a\" ] || a=/media/developer/woodruff/firestick/adb; [ -x \"$a\" ] || exit 1; command -v timeout >/dev/null || exit 1; timeout 4 \"$a\" connect 192.168.1.235:5555 >/dev/null 2>&1; timeout 8 \"$a\" -s 192.168.1.235:5555 shell {}",quote(command));
+    let shell = format!("a=$(command -v adb 2>/dev/null); [ -x \"$a\" ] || a=/media/developer/woodruff/firestick/adb; [ -x \"$a\" ] || exit 1; command -v timeout >/dev/null || exit 1; if timeout 1 /bin/sh -c true >/dev/null 2>&1; then flag=; elif timeout -t 1 /bin/sh -c true >/dev/null 2>&1; then flag=-t; else exit 1; fi; timeout $flag 4 \"$a\" connect 192.168.1.235:5555 >/dev/null 2>&1; timeout $flag 8 \"$a\" -s 192.168.1.235:5555 shell {}",quote(command));
     host(&shell).map_err(|_| Failure::Arcade)
 }
 fn core(system: &str) -> Option<&'static str> {
