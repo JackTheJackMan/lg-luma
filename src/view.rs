@@ -6122,7 +6122,7 @@ mod tests {
 
 /// TV-native search: the same glass, focus, font and remote geometry as Home.
 fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
-    use crate::universal_search::{CATEGORIES, Keyboard, PAGE_SIZE};
+    use crate::universal_search::{CATEGORIES, Keyboard, VIEW_ROWS};
     let search = &state.universal;
     let panel = Rect::new(84., 112., 1752., 880.);
     out.modal = Some(panel);
@@ -6152,15 +6152,14 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
         button(out, Target::SearchConfirm, "Launch · HDMI 2", Rect::new(990., 600., 370., 74.), false);
         return;
     }
-    if let Some(field) = search.keyboard {
-        let pair = field == Keyboard::Pair;
-        let label = if pair { "Enter the 4-digit code shown in IPVIO Phone Search" } else { "Search movies, series, channels, programmes, sport and games" };
+    if search.keyboard == Some(Keyboard::Pair) {
+        let label = "Enter the 4-digit code shown in IPVIO Phone Search";
         out.text(label, Rect::new(126., 245., 1668., 50.), text(28., 500, -0.02), c(0xd0ddeb, 1.), false);
-        let display = if pair { "•".repeat(search.draft.len()) } else { search.draft.clone() };
+        let display = "•".repeat(search.draft.len());
         out.glass(Rect::new(126., 307., 1668., 78.), 39.);
         out.text(display, Rect::new(157., 328., 1606., 48.), text(34., 500, -0.02), WHITE, false);
         for (i,key) in KEYS.iter().enumerate() {
-            if pair && (i < 26 || i == 36) { continue; }
+            if i < 26 || i == 36 { continue; }
             let rect = Rect::new(126. + (i % 10) as f32 * 168., 423. + (i / 10) as f32 * 91., 151., 74.);
             button(out, Target::SearchKey(i), key, rect, false);
         }
@@ -6168,56 +6167,91 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
         button(out, Target::SearchCancel, "Cancel", Rect::new(1500., 835., 294., 66.), false);
         return;
     }
-    let q = if search.query.is_empty() { "Enter search terms" } else { &search.query };
+    let typing = search.keyboard == Some(Keyboard::Query);
+    let q = if typing { &search.draft } else { &search.query };
+    let q = if q.is_empty() { "Search films, TV, sport or games" } else { q };
     button(out, Target::SearchQuery, q, Rect::new(126., 224., 990., 74.), false);
-    button(out, Target::SearchPair, if search.paired() { "IPVIO paired" } else { "Pair IPVIO" }, Rect::new(1134., 224., 292., 74.), false);
-    button(out, Target::SearchRetry, "Retry", Rect::new(1444., 224., 178., 74.), false);
-    button(out, Target::CloseDialog, "Close", Rect::new(1640., 224., 154., 74.), false);
-    for (i,label) in CATEGORIES.iter().enumerate() {
-        button(out, Target::SearchTab(i), label, Rect::new(126. + i as f32 * 240., 322., 228., 62.), i == search.category);
+    button(out, Target::SearchClear, "Clear", Rect::new(1130., 224., 132., 74.), false);
+    if !typing {
+        button(out, Target::SearchPair, if search.paired() { "IPVIO paired" } else { "Pair IPVIO" }, Rect::new(1276., 224., 250., 74.), false);
+        button(out, Target::SearchRetry, "Retry", Rect::new(1540., 224., 116., 74.), false);
+        button(out, Target::CloseDialog, "Close", Rect::new(1670., 224., 124., 74.), false);
     }
-    let top = if let Some(detail) = &search.detail {
-        let (label, style) = assets.fit_line(detail, text(25., 550, -0.02), 900., 16.);
-        out.text(label, Rect::new(126., 398., 900., 44.), style, WHITE, false);
-        button(out, Target::SearchSeason(-1), "‹ Season", Rect::new(1050., 394., 230., 54.), false);
-        out.text(format!("Season {}",search.season.unwrap_or(0)), Rect::new(1288., 406., 250., 38.), text(24., 500, 0.), WHITE, true);
-        button(out, Target::SearchSeason(1), "Season ›", Rect::new(1550., 394., 244., 54.), false);
-        462.
-    } else { 407. };
-    let visible = search.visible();
-    let page = search.page;
-    let start = page * PAGE_SIZE;
-    for (column,index) in visible.iter().skip(start).take(PAGE_SIZE).enumerate() {
-        let item = &search.rows[*index];
-        let rect = Rect::new(126. + column as f32 * 280., top, 258., 386.);
-        let target = Target::SearchItem(*index);
+
+    // Large, TV-readable horizontal cards preserve artwork and allow three
+    // results per row. The same renderer is used for the live typing preview.
+    let card = |out: &mut Scene, index: usize, column: usize, top: f32, height: f32, preview: bool| {
+        let item = &search.rows[index];
+        let rect = Rect::new(126. + column as f32 * 560., top, 538., height);
+        let target = Target::SearchItem(index);
         let focused = state.focus == target;
         out.glass(rect, 22.);
+        let image = Rect::new(rect.x + 10., rect.y + 10., 134., rect.h - 20.);
         if let Some(art) = &item.artwork {
-            out.draw.push(Draw::AppImage(art.clone(), Rect::new(rect.x + 9., rect.y + 9., rect.w - 18., 254.), 15., WHITE));
+            out.draw.push(Draw::AppImage(art.clone(), image, 15., WHITE));
         } else {
-            let placeholder = Rect::new(rect.x + 9., rect.y + 9., rect.w - 18., 254.);
-            out.draw.push(Draw::RoundedGradient(placeholder, 15., c(0x344961, 1.), c(0x192331, 1.)));
-            out.icon(assets, "search", Rect::new(rect.x + 96., rect.y + 84., 66., 66.), c(0xd8e9ff, 0.7));
-            out.text(CATEGORIES[search.category], Rect::new(rect.x + 10., rect.y + 166., rect.w - 20., 36.), text(22., 500, 0.), WHITE, true);
+            out.draw.push(Draw::RoundedGradient(image, 15., c(0x344961, 1.), c(0x192331, 1.)));
+            out.icon(assets, "search", Rect::new(image.x + 45., image.y + (image.h-44.)/2., 44., 44.), c(0xd8e9ff, 0.7));
         }
-        let (title, style) = assets.fit_line(&item.title, text(23., 550, -0.02), rect.w - 26., 15.);
-        out.text(title, Rect::new(rect.x + 13., rect.y + 276., rect.w - 26., 40.), style, WHITE, false);
-        // Detail can span two short lines within the card.
-        let (sub, style) = assets.fit_line(&item.detail, text(18., 400, -0.02), rect.w - 26., 13.);
-        out.text(sub, Rect::new(rect.x + 13., rect.y + 322., rect.w - 26., 40.), style, c(0xb9cce0, 1.), false);
+        let text_x = rect.x + 158.;
+        let text_w = rect.w - 174.;
+        if preview {
+            out.text(CATEGORIES[item.category], Rect::new(text_x, rect.y + 16., text_w, 28.), text(20., 550, 0.), c(0xb9cce0, 1.), false);
+        }
+        let (title, style) = assets.fit_line(&item.title, text(27., 550, -0.02), text_w, 17.);
+        out.text(title, Rect::new(text_x, rect.y + if preview { 56. } else { 42. }, text_w, 44.), style, WHITE, false);
+        let (sub, style) = assets.fit_line(&item.detail, text(21., 400, 0.), text_w, 15.);
+        out.text(sub, Rect::new(text_x, rect.y + if preview { 106. } else { 99. }, text_w, 36.), style, c(0xb9cce0, 1.), false);
         if focused { out.ring(rect, 22.); }
         out.control(target, rect, false);
+    };
+
+    if typing {
+        let preview = search.preview();
+        if preview.is_empty() {
+            let (label, style) = assets.fit_line(&search.status, text(25., 450, 0.), 1600., 18.);
+            out.text(label, Rect::new(126., 370., 1668., 65.), style, c(0xd0ddeb, 1.), true);
+        } else {
+            for (column,index) in preview.into_iter().enumerate() { card(out,index,column,326.,210.,true); }
+        }
+        // The results remain visible above the keyboard and can be selected
+        // directly. Done only closes the keyboard; it is not a search submit.
+        for (i,key) in KEYS.iter().enumerate() {
+            let rect = Rect::new(126. + (i % 10) as f32 * 168., 554. + (i / 10) as f32 * 76., 151., 64.);
+            button(out, Target::SearchKey(i), key, rect, false);
+        }
+        let (status, style) = assets.fit_line(&search.status, text(21., 400, 0.), 1300., 16.);
+        out.text(status, Rect::new(126., 875., 1300., 52.), style, c(0xd0ddeb, 1.), false);
+        return;
     }
-    let last = visible.len().saturating_sub(1) / PAGE_SIZE;
+
+    let detail = search.detail.is_some();
+    if let Some(title) = &search.detail {
+        let (label, style) = assets.fit_line(title, text(25., 550, -0.02), 900., 16.);
+        out.text(label, Rect::new(126., 315., 900., 44.), style, WHITE, false);
+        button(out, Target::SearchSeason(-1), "‹ Season", Rect::new(1050., 310., 230., 54.), false);
+        out.text(format!("Season {}",search.season.unwrap_or(0)), Rect::new(1288., 322., 250., 38.), text(24., 500, 0.), WHITE, true);
+        button(out, Target::SearchSeason(1), "Season ›", Rect::new(1550., 310., 244., 54.), false);
+    }
+    let top = if detail { 386. } else { 320. };
+    let stride = if detail { 238. } else { 262. };
+    let height = if detail { 190. } else { 216. };
+    let groups = search.groups();
+    for (row, group) in groups.iter().skip(search.page).take(VIEW_ROWS).enumerate() {
+        let y = top + row as f32 * stride;
+        let label = if detail { "Episodes" } else { CATEGORIES[search.rows[group[0]].category] };
+        out.text(label, Rect::new(126., y, 1668., 36.), text(25., 550, -0.02), WHITE, false);
+        for (col,&index) in group.iter().enumerate() { card(out,index,col,y+40.,height,false); }
+    }
+
     let footer = if let Target::SearchItem(i) = &state.focus {
         search.rows.get(*i).map(|item| format!("{} · {}", item.title, item.detail)).unwrap_or_else(|| search.status.clone())
     } else { search.status.clone() };
-    let (footer, style) = assets.fit_line(&footer, text(23., 400, 0.), 1010., 18.);
-    out.text(footer, Rect::new(126., 895., 1030., 55.), style, c(0xd0ddeb, 1.), false);
-    if !visible.is_empty() {
-        button(out, Target::SearchPage(-1), "‹ Previous", Rect::new(1160., 885., 210., 62.), false);
-        out.text(format!("{} / {}",page + 1,last + 1), Rect::new(1384., 900., 172., 40.), text(24., 500, 0.), WHITE, true);
-        button(out, Target::SearchPage(1), "Next ›", Rect::new(1570., 885., 224., 62.), false);
+    let (footer, style) = assets.fit_line(&footer, text(23., 400, 0.), 1350., 18.);
+    out.text(footer, Rect::new(126., 895., 1350., 55.), style, c(0xd0ddeb, 1.), false);
+    if search.page + VIEW_ROWS < groups.len() {
+        out.text("↓ More results", Rect::new(1510., 900., 284., 40.), text(22., 500, 0.), WHITE, true);
+    } else if search.page > 0 {
+        out.text("↑ More results", Rect::new(1510., 900., 284., 40.), text(22., 500, 0.), WHITE, true);
     }
 }

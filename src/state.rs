@@ -105,9 +105,8 @@ pub enum Target {
     SearchQuery,
     SearchPair,
     SearchRetry,
-    SearchTab(usize),
+    SearchClear,
     SearchItem(usize),
-    SearchPage(i32),
     SearchSeason(i32),
     SearchKey(usize),
     SearchConfirm,
@@ -735,9 +734,16 @@ impl State {
 
     pub fn tick(&mut self) {
         let open = matches!(self.overlay, Some(Overlay::UniversalSearch));
-        let safe_refresh = matches!(self.focus, Target::SearchQuery | Target::SearchRetry | Target::SearchTab(_));
+        let safe_refresh = matches!(self.focus, Target::SearchQuery | Target::SearchRetry | Target::SearchClear);
         let (dirty, close) = self.universal.poll(open, safe_refresh);
         self.dirty |= dirty && open;
+        if dirty && open && !close && let Target::SearchItem(index) = &self.focus
+            && !self.universal.ensure_visible(*index)
+        {
+            self.focus = if self.universal.keyboard == Some(crate::universal_search::Keyboard::Query) {
+                Target::SearchKey(0)
+            } else { Target::SearchQuery };
+        }
         if close && open {
             self.overlay = None;
             self.focus = Target::UniversalSearch;
@@ -2367,7 +2373,19 @@ impl State {
         // Navigation is defined on the left-to-right layout; a mirrored scene
         // swaps what Left and Right mean on screen. The Latin on-screen
         // keyboard keeps its left-to-right keys.
-        if matches!(self.overlay, Some(Overlay::UniversalSearch)) && self.universal.launching { return vec![]; }
+        if matches!(self.overlay, Some(Overlay::UniversalSearch)) {
+            if self.universal.launching { return vec![]; }
+            if self.universal.keyboard.is_none() && self.universal.confirm.is_none()
+                && matches!(direction, Direction::Up | Direction::Down)
+                && let Target::SearchItem(index) = &self.focus
+                && let Some(next) = self.universal.move_result(*index, matches!(direction, Direction::Down))
+            {
+                self.focus = Target::SearchItem(next);
+                self.pointer = false;
+                self.dirty = true;
+                return vec![];
+            }
+        }
         let screen_direction = direction;
         let swap = self.layout_rtl() && !matches!(self.overlay, Some(Overlay::Keyboard));
         let direction = match direction {
@@ -4626,6 +4644,18 @@ impl State {
                         if self.universal.key(i) { self.focus = Target::SearchQuery; }
                     }
                     Target::SearchCancel => { self.universal.back(); self.focus = Target::SearchQuery; }
+                    Target::SearchClear if self.universal.keyboard == Some(Keyboard::Query) => {
+                        self.universal.clear_query();
+                        self.focus = Target::SearchKey(0);
+                    }
+                    Target::SearchItem(i) if self.universal.keyboard == Some(Keyboard::Query) => {
+                        self.universal.select(i);
+                        if self.universal.confirm.is_some() { self.focus = Target::SearchCancel; }
+                        else if self.universal.detail.is_some() { self.focus = Target::SearchQuery; }
+                    }
+                    Target::SearchQuery if self.universal.keyboard == Some(Keyboard::Query) => {
+                        self.focus = Target::SearchKey(0);
+                    }
                     _ => {}
                 }
             } else if self.universal.confirm.is_some() {
@@ -4636,7 +4666,7 @@ impl State {
                 }
             } else {
                 match self.focus.clone() {
-                    Target::SearchQuery if !self.universal.busy => {
+                    Target::SearchQuery => {
                         self.universal.edit(Keyboard::Query);
                         self.focus = Target::SearchKey(0);
                     }
@@ -4645,13 +4675,16 @@ impl State {
                         self.focus = Target::SearchKey(26);
                     }
                     Target::SearchRetry => self.universal.search(),
-                    Target::SearchTab(i) => self.universal.set_category(i),
+                    Target::SearchClear => {
+                        self.universal.clear_query();
+                        self.universal.edit(Keyboard::Query);
+                        self.focus = Target::SearchKey(0);
+                    }
                     Target::SearchItem(i) => {
                         self.universal.select(i);
                         if self.universal.confirm.is_some() { self.focus = Target::SearchCancel; }
                         else if self.universal.detail.is_some() { self.focus = Target::SearchQuery; }
                     }
-                    Target::SearchPage(delta) => self.universal.change_page(delta),
                     Target::SearchSeason(delta) => {
                         let seasons = self.universal.seasons();
                         if !seasons.is_empty() {

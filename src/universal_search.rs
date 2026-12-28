@@ -1,10 +1,12 @@
 //! Woodruff Home Universal Search. No credentials or catalogue are written to disk.
 use serde_json::Value;
-use std::{io::Read, sync::{Arc, mpsc}, time::{Duration, Instant}};
+use std::{io::Read, sync::{Arc, Mutex, OnceLock, mpsc}, time::{Duration, Instant}};
 use crate::app_artwork::Artwork;
 
 pub const CATEGORIES: [&str; 7] = ["Movies", "Series", "Live TV", "On now", "Upcoming", "Sport", "Arcade"];
-pub const PAGE_SIZE: usize = 6;
+const GROUP_SIZE: usize = 3;
+pub const VIEW_ROWS: usize = 2;
+const TYPE_DELAY: Duration = Duration::from_millis(450);
 const BASE: &str = "http://192.168.1.235:8765";
 const ROOT: &str = "/storage/emulated/0/WoodruffArcade/Games/";
 const RA: &str = "com.retroarch.ra32";
@@ -21,6 +23,7 @@ pub enum Action {
 }
 #[derive(Clone)]
 pub struct Item {
+    pub category: usize,
     pub title: String,
     pub detail: String,
     pub action: Action,
@@ -28,15 +31,15 @@ pub struct Item {
     pub artwork: Option<Arc<Artwork>>,
 }
 impl Item {
-    fn new(title: String, detail: String, action: Action, poster: String) -> Self {
-        Self { title, detail, action, poster, artwork: None }
+    fn new(category: usize, title: String, detail: String, action: Action, poster: String) -> Self {
+        Self { category, title, detail, action, poster, artwork: None }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keyboard { Query, Pair }
 #[derive(Clone)]
-enum Job { Pair, Search(usize, String), Episodes(String), Play(Action, Option<String>), Artwork(Vec<(usize, String)>) }
-enum Reply { Rows(Vec<Item>, String), Poster(usize, Option<Arc<Artwork>>), Finished, Paired, Error(Failure), Launched }
+enum Job { Pair, Search(String), Episodes(String), Play(Action, Option<String>), Artwork(Vec<(usize, String)>) }
+enum Reply { Partial(Vec<Item>), Rows(Vec<Item>, String, Option<Failure>), Poster(usize, Option<Arc<Artwork>>), Finished, Paired, Error(Failure), Launched }
 #[derive(Clone, Copy)]
 #[derive(Debug)]
 enum Failure { Pair, Locked, Offline, Loading, Invalid, Arcade, ArcadeService, ArcadeAdapter, Launch, Hdmi }
@@ -63,11 +66,11 @@ pub struct Search {
     code: String,
     verified: bool,
     pub keyboard: Option<Keyboard>,
-    pub category: usize,
     pub rows: Vec<Item>,
     pub page: usize,
     pub detail: Option<String>,
     previous_rows: Vec<Item>,
+    previous_page: usize,
     pub season: Option<u64>,
     pub confirm: Option<Item>,
     pub busy: bool,
@@ -76,19 +79,23 @@ pub struct Search {
     rx: Option<mpsc::Receiver<Reply>>,
     refreshed: Instant,
     retry_after: Option<Instant>,
+    pending_query: Option<Instant>,
+    discard_search: bool,
+    partial_ready: bool,
 }
 impl Default for Search {
     fn default() -> Self {
         Self { query: String::new(), draft: String::new(), code: String::new(), verified: false,
-            keyboard: None, category: 0, rows: vec![], page: 0, detail: None,
-            previous_rows: vec![], season: None, confirm: None, busy: false, launching: false,
-            status: String::new(), rx: None, refreshed: Instant::now(), retry_after: None }
+            keyboard: None, rows: vec![], page: 0, detail: None,
+            previous_rows: vec![], previous_page: 0, season: None, confirm: None, busy: false, launching: false,
+            status: String::new(), rx: None, refreshed: Instant::now(), retry_after: None, pending_query: None, discard_search: false, partial_ready: false }
     }
 }
 impl Search {
     pub fn edit(&mut self, field: Keyboard) {
         self.keyboard = Some(field);
         self.draft = if field == Keyboard::Query { self.query.clone() } else { String::new() };
+        if field == Keyboard::Query && !self.busy { self.load_artwork(); }
     }
     pub fn key(&mut self, index: usize) -> bool {
         let Some(field) = self.keyboard else { return false; };
@@ -107,11 +114,14 @@ impl Search {
                     self.code = std::mem::take(&mut self.draft);
                     self.verified = false;
                 } else {
-                    self.query = std::mem::take(&mut self.draft).trim().to_owned();
+                    self.draft.clear();
+                    if self.pending_query.is_some() {
+                        self.pending_query = Some(Instant::now());
+                    }
                 }
                 self.keyboard = None;
                 if field == Keyboard::Pair { self.start(Job::Pair); }
-                else { self.search(); }
+                else if !self.busy && self.pending_query.is_none() { self.load_artwork(); }
                 return true;
             }
             "Delete" => { self.draft.pop(); }
@@ -124,17 +134,39 @@ impl Search {
                 }
             }
         }
+        if field == Keyboard::Query {
+            self.queue_query(self.draft.trim().to_owned());
+        }
         false
     }
     pub fn paired(&self) -> bool { self.verified }
-    pub fn set_category(&mut self, category: usize) {
-        if category < CATEGORIES.len() && !self.busy && !self.launching {
-            self.category = category;
-            self.search();
-        }
+    pub fn clear_query(&mut self) {
+        if self.launching { return; }
+        self.draft.clear();
+        self.queue_query(String::new());
+    }
+    fn queue_query(&mut self, query: String) {
+        if self.launching || self.query == query { return; }
+        self.query = query;
+        self.detail = None;
+        self.previous_rows.clear();
+        self.season = None;
+        self.confirm = None;
+        self.rows.clear();
+        self.page = 0;
+        // A running network search is allowed to finish, but its results cannot
+        // overwrite newer input. Artwork work can be discarded immediately.
+        self.discard_search = self.busy;
+        self.partial_ready = false;
+        if !self.busy { self.rx = None; }
+        self.pending_query = (!self.query.is_empty()).then(|| Instant::now() + TYPE_DELAY);
+        self.status = if self.query.is_empty() { "Search films, programmes, sport or games.".into() }
+            else { "Searching…".into() };
     }
     pub fn search(&mut self) {
         if self.launching || self.busy { return; }
+        self.pending_query = None;
+        self.discard_search = false;
         self.detail = None;
         self.previous_rows.clear();
         self.season = None;
@@ -143,24 +175,33 @@ impl Search {
         self.page = 0;
         self.rx = None;
         self.busy = false;
-        if self.category != 6 && !self.verified {
-            if !self.code.is_empty() { self.start(Job::Pair); }
-            else { self.status = "Pair with IPVIO to search your subscription. Arcade works independently.".into(); }
+        if self.query.is_empty() {
+            self.status = "Search films, programmes, sport or games.".into();
             return;
         }
-        if self.category != 5 && self.category != 6 && self.query.is_empty() {
-            self.status = "Enter a title, channel or programme to search.".into();
-            return;
-        }
-        self.start(Job::Search(self.category, self.query.clone()));
+        self.start(Job::Search(self.query.clone()));
     }
     pub fn select(&mut self, index: usize) {
-        if self.busy || self.launching { return; }
+        if self.launching || (self.busy && !self.partial_ready) { return; }
         let Some(item) = self.rows.get(index).cloned() else { return; };
+        // Opening a series replaces the worker with its episode request.
+        // A movie confirmation leaves the read-only search running so Cancel
+        // returns to the complete result set.
+        if self.partial_ready && matches!(&item.action,Action::Series(_)) {
+            self.rx = None;
+            self.busy = false;
+            self.partial_ready = false;
+        }
+        let was_typing = self.keyboard == Some(Keyboard::Query);
+        self.keyboard = None;
+        if was_typing { self.ensure_visible(index); }
+        self.draft.clear();
+        self.pending_query = None;
         match &item.action {
             Action::Series(id) => {
                 self.detail = Some(item.title.clone());
                 self.previous_rows = std::mem::take(&mut self.rows);
+                self.previous_page = self.page;
                 self.season = None;
                 self.page = 0;
                 self.start(Job::Episodes(id.clone()));
@@ -172,7 +213,7 @@ impl Search {
     pub fn confirm_launch(&mut self) {
         if self.launching { return; }
         if let Some(item) = self.confirm.take() {
-            let expected = match self.category {
+            let expected = match item.category {
                 0 | 2 => Some(item.title.clone()),
                 1 => self.detail.clone(),
                 3 | 4 => item.detail.split(" · ").next().map(str::to_owned),
@@ -183,19 +224,23 @@ impl Search {
     }
     pub fn back(&mut self) -> bool {
         if self.launching { return true; }
-        if self.keyboard.take().is_some() { self.draft.clear(); return true; }
+        if self.keyboard.take().is_some() {
+            self.draft.clear();
+            if !self.busy && self.pending_query.is_none() { self.load_artwork(); }
+            return true;
+        }
         if self.confirm.take().is_some() { return true; }
         if self.detail.take().is_some() {
             self.rx = None;
             self.busy = false;
             self.rows = std::mem::take(&mut self.previous_rows);
             self.season = None;
-            self.page = 0;
-            self.status.clear();
+            self.page = self.previous_page;
+            self.status = format!("{} results", self.rows.len());
+            self.load_artwork();
             return true;
         }
-        self.rx = None;
-        self.busy = false;
+        self.dismiss();
         false
     }
     pub fn seasons(&self) -> Vec<u64> {
@@ -211,27 +256,86 @@ impl Search {
             self.season.is_none_or(|s| matches!(&row.action, Action::Play { season, .. } if *season == s))
         }).map(|(i, _)| i).collect()
     }
-    pub fn change_page(&mut self, delta: i32) {
-        let last = self.visible().len().saturating_sub(1) / PAGE_SIZE;
-        let next = (self.page as i32 + delta).clamp(0, last as i32) as usize;
-        if next != self.page {
-            self.page = next;
-            let posters: Vec<_> = self.visible().into_iter().skip(self.page * PAGE_SIZE).take(PAGE_SIZE)
-                .filter_map(|i| { let row = &self.rows[i]; (!row.poster.is_empty() && row.artwork.is_none()).then(||(i,row.poster.clone())) }).collect();
-            if !posters.is_empty() {
-                let (tx,rx) = mpsc::channel();
-                self.rx = Some(rx);
-                let _ = std::thread::Builder::new().name("woodruff-artwork".into()).spawn(move || {
-                    run(Job::Artwork(posters),"",tx);
-                });
+    /// Each row belongs to one category. Interleave category rows so the
+    /// first results from every source appear before long tails of movies.
+    pub fn groups(&self) -> Vec<Vec<usize>> {
+        result_groups(&self.rows, &self.visible(), self.detail.is_some())
+    }
+    pub fn window(&self) -> Vec<Vec<usize>> {
+        self.groups().into_iter().skip(self.page).take(VIEW_ROWS).collect()
+    }
+    pub fn preview(&self) -> Vec<usize> {
+        let groups = self.groups();
+        let mut picked = Vec::new();
+        let mut seen = [false; CATEGORIES.len()];
+        for row in &groups {
+            if let Some(&first) = row.first() {
+                let kind = self.rows[first].category;
+                if !seen[kind] {
+                    seen[kind] = true;
+                    picked.push(first);
+                }
+            }
+            if picked.len() == GROUP_SIZE { return picked; }
+        }
+        for i in groups.into_iter().flatten() {
+            if !picked.contains(&i) { picked.push(i); }
+            if picked.len() == GROUP_SIZE { break; }
+        }
+        picked
+    }
+    /// Remote D-pad vertical navigation scrolls the viewport, not a page button.
+    pub fn move_result(&mut self, current: usize, down: bool) -> Option<usize> {
+        let groups = self.groups();
+        let (row, column) = groups.iter().enumerate().find_map(|(r,g)| {
+            g.iter().position(|&i| i == current).map(|c| (r,c))
+        })?;
+        let next = if down { row.checked_add(1)? } else { row.checked_sub(1)? };
+        let group = groups.get(next)?;
+        let target = *group.get(column.min(group.len().saturating_sub(1)))?;
+        let old_page = self.page;
+        if next < self.page { self.page = next; }
+        else if next >= self.page + VIEW_ROWS { self.page = next + 1 - VIEW_ROWS; }
+        if old_page != self.page { self.load_artwork(); }
+        Some(target)
+    }
+    pub fn ensure_visible(&mut self, current: usize) -> bool {
+        if self.keyboard == Some(Keyboard::Query) { return self.preview().contains(&current); }
+        let groups = self.groups();
+        let Some(row) = groups.iter().position(|g| g.contains(&current)) else { return false; };
+        let old_page = self.page;
+        if row < self.page { self.page = row; }
+        else if row >= self.page + VIEW_ROWS { self.page = row + 1 - VIEW_ROWS; }
+        if old_page != self.page { self.load_artwork(); }
+        true
+    }
+    fn load_artwork(&mut self) {
+        if self.busy || self.launching { return; }
+        let mut indices: Vec<_> = self.window().into_iter().flatten().collect();
+        if self.keyboard == Some(Keyboard::Query) {
+            for i in self.preview() {
+                if !indices.contains(&i) { indices.push(i); }
             }
         }
+        let posters: Vec<_> = indices.into_iter().filter_map(|i| {
+            let item = &self.rows[i];
+            (!item.poster.is_empty() && item.artwork.is_none()).then(|| (i,item.poster.clone()))
+        }).collect();
+        if posters.is_empty() { return; }
+        let (tx,rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let _ = std::thread::Builder::new().name("woodruff-artwork".into()).spawn(move || {
+            run(Job::Artwork(posters),"",tx);
+        });
     }
     pub fn dismiss(&mut self) {
         if self.launching { return; }
         self.keyboard = None;
         self.draft.clear();
         self.confirm = None;
+        self.pending_query = None;
+        self.discard_search = false;
+        self.partial_ready = false;
         self.rx = None;
         self.busy = false;
     }
@@ -239,10 +343,13 @@ impl Search {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
+        self.partial_ready = false;
         self.launching = matches!(&job, Job::Play(..));
         self.status = if self.launching { "Starting on Firestick…" } else { "Searching…" }.into();
         self.refreshed = Instant::now();
-        let code = self.code.clone();
+        let code = if matches!(&job, Job::Search(_)) && !self.verified {
+            String::new()
+        } else { self.code.clone() };
         let result = std::thread::Builder::new().name("woodruff-search".into()).spawn(move || {
             run(job, &code, tx);
         });
@@ -258,17 +365,39 @@ impl Search {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.rx = None;
-                    if self.busy { self.busy = false; self.launching = false; self.status = "Request ended. Retry.".into(); dirty = true; }
+                    if self.busy {
+                        self.busy = false;
+                        self.launching = false;
+                        self.partial_ready = false;
+                        if !self.discard_search { self.status = "Request ended. Retry.".into(); }
+                        self.discard_search = false;
+                        dirty = true;
+                    }
                     break;
                 }
             };
             dirty = true;
             match reply {
-                Reply::Rows(rows, status) => {
+                Reply::Partial(rows) => {
+                    if !self.discard_search && !rows.is_empty() {
+                        self.rows = rows;
+                        self.partial_ready = true;
+                        self.status = format!("{} results · Checking other sources…",self.rows.len());
+                    }
+                }
+                Reply::Rows(rows, status, auth_failure) => {
+                    self.rx = None;
+                    self.busy = false;
+                    self.partial_ready = false;
+                    if let Some(error) = auth_failure { self.auth_error(error); }
+                    if self.discard_search {
+                        self.discard_search = false;
+                        continue;
+                    }
                     self.rows = rows;
                     self.status = status;
-                    self.busy = false;
                     if self.detail.is_some() { self.season = self.seasons().first().copied(); }
+                    self.load_artwork();
                 }
                 Reply::Poster(i, artwork) => if let Some(row) = self.rows.get_mut(i) { row.artwork = artwork; },
                 Reply::Finished => { self.rx = None; self.busy = false; }
@@ -279,22 +408,50 @@ impl Search {
                 Reply::Launched => { self.rx = None; self.busy = false; self.launching = false; self.status.clear(); close = true; }
                 Reply::Error(error) => {
                     self.rx = None; self.busy = false; self.launching = false;
-                    if matches!(error, Failure::Pair | Failure::Locked) { self.code.clear(); self.verified = false; }
-                    if matches!(error, Failure::Locked) { self.retry_after = Some(Instant::now() + Duration::from_secs(60)); }
-                    self.status = error.message().into();
+                    self.auth_error(error);
+                    if !self.discard_search { self.status = error.message().into(); }
+                    self.discard_search = false;
                 }
             }
         }
+        if open && !self.busy && !self.launching
+            && self.pending_query.is_some_and(|deadline| Instant::now() >= deadline) {
+            self.search();
+            dirty = true;
+        }
         if open && safe_refresh && self.rx.is_none() && !self.busy && self.keyboard.is_none()
             && self.detail.is_none() && self.confirm.is_none()
-            && self.refreshed.elapsed() >= Duration::from_secs(90)
-            && (self.category == 6 || (self.paired() && (self.category == 5 || !self.query.is_empty()))) {
+            && self.pending_query.is_none() && !self.query.is_empty()
+            && self.refreshed.elapsed() >= Duration::from_secs(90) {
             // Never replace a result while the user is focused on it.
             self.search();
             dirty = true;
         }
         (dirty, close)
     }
+    fn auth_error(&mut self, error: Failure) {
+        if matches!(error, Failure::Pair | Failure::Locked) { self.code.clear(); self.verified = false; }
+        if matches!(error, Failure::Locked) { self.retry_after = Some(Instant::now() + Duration::from_secs(60)); }
+    }
+}
+
+fn result_groups(rows: &[Item], visible: &[usize], episode_detail: bool) -> Vec<Vec<usize>> {
+    if episode_detail { return visible.chunks(GROUP_SIZE).map(|g| g.to_vec()).collect(); }
+    let mut buckets: [Vec<usize>; CATEGORIES.len()] = std::array::from_fn(|_| Vec::new());
+    for &i in visible {
+        if let Some(bucket) = buckets.get_mut(rows[i].category) { bucket.push(i); }
+    }
+    let rounds = buckets.iter().map(|b| b.len().div_ceil(GROUP_SIZE)).max().unwrap_or(0);
+    let mut groups = Vec::new();
+    for round in 0..rounds {
+        for bucket in &buckets {
+            let start = round * GROUP_SIZE;
+            if start < bucket.len() {
+                groups.push(bucket[start..(start + GROUP_SIZE).min(bucket.len())].to_vec());
+            }
+        }
+    }
+    groups
 }
 
 fn agent(seconds: u64) -> ureq::Agent {
@@ -343,17 +500,17 @@ fn media(v: &Value, category: usize) -> Result<Vec<Item>, Failure> {
         else if let Some(y) = x["y"].as_u64().filter(|y| *y > 0) { detail = format!("{y} · {detail}"); }
         let action = if category == 1 { Action::Series(id) } else { play(id) };
         let poster = x["p"].as_str().filter(|s| s.len() <= 4096).unwrap_or("").to_owned();
-        Some(Item::new(title,detail,action,poster))
+        Some(Item::new(category,title,detail,action,poster))
     }).collect())
 }
-fn programmes(v: &Value) -> Result<Vec<Item>, Failure> {
+fn programmes(v: &Value, category: usize) -> Result<Vec<Item>, Failure> {
     Ok(array(v)?.iter().take(MAX_ROWS).filter_map(|x| {
         let id = id(x,"id")?;
         let title = field(x,"t");
         let s = x["s"].as_u64()?;
         let e = x["e"].as_u64()?;
         if title.is_empty() || e <= s || e <= crate::state::unix_now() { return None; }
-        Some(Item::new(title,format!("{} · {} – {}",field(x,"c"),time_label(s),time_label(e)),play(id),String::new()))
+        Some(Item::new(category,title,format!("{} · {} – {}",field(x,"c"),time_label(s),time_label(e)),play(id),String::new()))
     }).collect())
 }
 fn sports(v: &Value, q: &str) -> Result<Vec<Item>, Failure> {
@@ -370,7 +527,7 @@ fn sports(v: &Value, q: &str) -> Result<Vec<Item>, Failure> {
         let watch = x["w"].as_bool() == Some(true);
         let when = if state == 1 { format!("LIVE · {}",field(x,"d")) } else { time_label(x["t"].as_u64()?) };
         let detail = format!("{league} · {when} · {}",if watch {"Channel matched"} else {"No channel match"});
-        Some(Item::new(title,detail,if watch { Action::Sport(key) } else { Action::Unavailable },String::new()))
+        Some(Item::new(5,title,detail,if watch { Action::Sport(key) } else { Action::Unavailable },String::new()))
     }).collect())
 }
 fn episodes(v: &Value, series: &str) -> Result<Vec<Item>, Failure> {
@@ -378,7 +535,7 @@ fn episodes(v: &Value, series: &str) -> Result<Vec<Item>, Failure> {
         let s = x["s"].as_u64()?;
         let e = x["n"].as_u64()?;
         let title = field(x,"t");
-        Some(Item::new(format!("S{s:02} E{e:02} · {title}"),format!("Season {s} · Episode {e}"),
+        Some(Item::new(1,format!("S{s:02} E{e:02} · {title}"),format!("Season {s} · Episode {e}"),
             Action::Play { id: series.into(), season: s, episode: e },String::new()))
     }).collect();
     rows.sort_by_key(|r| match &r.action { Action::Play { season, episode, .. } => (*season,*episode), _ => (0,0) });
@@ -425,26 +582,83 @@ fn run(job: Job, code: &str, tx: mpsc::Sender<Reply>) {
             return;
         }
         Job::Episodes(id) => api(code,"eps",&[("id",&id)]).and_then(|v| episodes(&v,&id)),
-        Job::Search(c,q) => match c {
-            0..=2 => api(code,"search",&[("q",&q)]).and_then(|v| media(&v,c)),
-            3..=4 => api(code,"prog",&[("q",&q),("t",if c == 3 {"live"} else {"up"})]).and_then(|v| programmes(&v)),
-            5 => api(code,"sport",&[("v","today")]).and_then(|v| sports(&v,&q)),
-            6 => arcade(&q),
-            _ => Err(Failure::Invalid),
-        },
+        Job::Search(q) => {
+            let (rows,status,auth_failure) = combined_search(code,&q,&tx);
+            let _ = tx.send(Reply::Rows(rows,status,auth_failure));
+            return;
+        }
     };
     match result {
         Err(e) => { let _ = tx.send(Reply::Error(e)); }
         Ok(rows) => {
             let status = if rows.is_empty() { "No matching results.".into() } else { format!("{} results",rows.len()) };
-            let posters: Vec<_> = rows.iter().enumerate().filter(|(_,r)| !r.poster.is_empty()).filter(|(i,_)| *i < PAGE_SIZE).map(|(i,r)|(i,r.poster.clone())).collect();
-            if tx.send(Reply::Rows(rows,status)).is_err() { return; }
-            for (i,url) in posters {
-                if tx.send(Reply::Poster(i,poster(&url))).is_err() { return; }
-            }
-            let _ = tx.send(Reply::Finished);
+            let _ = tx.send(Reply::Rows(rows,status,None));
         }
     }
+}
+
+fn rank_rows(rows: &mut [Item], q: &str) {
+    let query = q.to_lowercase();
+    rows.sort_by_cached_key(|r| {
+        let title = r.title.to_lowercase();
+        let rank = if title == query { 0 } else if title.starts_with(&query) { 1 } else if title.contains(&query) { 2 } else { 3 };
+        (r.category,rank,title)
+    });
+}
+
+fn combined_search(code: &str, q: &str, tx: &mpsc::Sender<Reply>) -> (Vec<Item>, String, Option<Failure>) {
+    std::thread::scope(|scope| {
+        let games = scope.spawn(|| arcade(q));
+        let mut rows = Vec::new();
+        let mut failures = Vec::new();
+        if code.is_empty() {
+            failures.push(Failure::Pair);
+        } else {
+            // Validate the PIN with a single request before allowing further
+            // calls. A stale PIN must not generate a burst of failed attempts.
+            match api(code,"search",&[("q",q)]) {
+                Ok(data) => {
+                    for category in 0..=2 {
+                        match media(&data,category) {
+                            Ok(found) => rows.extend(found),
+                            Err(error) => failures.push(error),
+                        }
+                    }
+                    rank_rows(&mut rows,q);
+                    // Media is usually available before the EPG and sports
+                    // providers. Its indices remain stable in the final list.
+                    let _ = tx.send(Reply::Partial(rows.clone()));
+                    let now = scope.spawn(|| api(code,"prog",&[("q",q),("t","live")]).and_then(|v| programmes(&v,3)));
+                    let upcoming = scope.spawn(|| api(code,"prog",&[("q",q),("t","up")]).and_then(|v| programmes(&v,4)));
+                    let sport = scope.spawn(|| api(code,"sport",&[("v","today")]).and_then(|v| sports(&v,q)));
+                    for result in [now.join(),upcoming.join(),sport.join()] {
+                        match result.unwrap_or(Err(Failure::Invalid)) {
+                            Ok(found) => rows.extend(found),
+                            Err(error) => failures.push(error),
+                        }
+                    }
+                }
+                Err(error) => failures.push(error),
+            }
+        }
+        match games.join().unwrap_or(Err(Failure::Arcade)) {
+            Ok(found) => rows.extend(found),
+            Err(error) => failures.push(error),
+        }
+        let auth = failures.iter().copied().find(|f| matches!(f,Failure::Locked))
+            .or_else(|| failures.iter().copied().find(|f| matches!(f,Failure::Pair)));
+        rank_rows(&mut rows,q);
+        let mut status = if rows.is_empty() { "No matching results.".into() } else { format!("{} results",rows.len()) };
+        if let Some(error) = auth {
+            status.push_str(if code.is_empty() { " · Pair IPVIO for media." } else { " · " });
+            if !code.is_empty() { status.push_str(error.message()); }
+        }
+        if failures.iter().any(|f| !matches!(f,Failure::Pair | Failure::Locked)) {
+            status.push_str(" · Some sources unavailable. Retry.");
+        }
+        // Keep successful sources usable when another provider fails.
+        (rows,status,if code.is_empty() { None } else { auth })
+    })
 }
 
 // Use the existing root Homebrew service (same mechanism as v0.9.3 launchers).
@@ -497,14 +711,23 @@ fn game(path: &str) -> Option<Item> {
     if name.contains('/') || name.starts_with('.') || name.to_ascii_lowercase().starts_with("readme") || name.chars().any(char::is_control) { return None; }
     let (title,ext) = name.rsplit_once('.')?;
     if !matches!(ext.to_ascii_lowercase().as_str(),"nes"|"sfc"|"smc"|"gb"|"gbc"|"gba"|"md"|"gen"|"sms"|"gg"|"cue"|"chd"|"z64"|"n64"|"v64"|"nds"|"iso"|"cso"|"gdi") { return None; }
-    Some(Item::new(title.replace('_'," "),system.into(),Action::Game {path:path.into(),core:core(system)?},String::new()))
+    Some(Item::new(6,title.replace('_'," "),system.into(),Action::Game {path:path.into(),core:core(system)?},String::new()))
 }
+type ArcadeCatalogue = Option<(Instant, Vec<Item>)>;
+static ARCADE_CACHE: OnceLock<Mutex<ArcadeCatalogue>> = OnceLock::new();
 fn arcade(q: &str) -> Result<Vec<Item>, Failure> {
-    let list = adb(&format!("test -d {} || exit 1; for d in {}*; do [ -d \"$d\" ] || continue; for f in \"$d\"/*; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done; done; printf 'WOODRUFF_SCAN_OK\\n'",quote(ROOT),quote(ROOT)))?;
-    if !list.lines().any(|l| l.trim()=="WOODRUFF_SCAN_OK") { return Err(Failure::Arcade); }
+    let mut cache = ARCADE_CACHE.get_or_init(|| Mutex::new(None)).lock().map_err(|_| Failure::Arcade)?;
+    if cache.as_ref().is_none_or(|(at,_)| at.elapsed() >= Duration::from_secs(90)) {
+        let list = adb(&format!("test -d {} || exit 1; for d in {}*; do [ -d \"$d\" ] || continue; for f in \"$d\"/*; do [ -f \"$f\" ] && printf '%s\\n' \"$f\"; done; done; printf 'WOODRUFF_SCAN_OK\\n'",quote(ROOT),quote(ROOT)))?;
+        if !list.lines().any(|l| l.trim()=="WOODRUFF_SCAN_OK") { return Err(Failure::Arcade); }
+        let all: Vec<_> = list.lines().filter_map(|l| game(l.trim_end_matches('\r'))).collect();
+        *cache = Some((Instant::now(),all));
+    }
     let q = q.to_lowercase();
-    let mut rows: Vec<_> = list.lines().filter_map(|l| game(l.trim_end_matches('\r'))).filter(|r| format!("{} {}",r.title,r.detail).to_lowercase().contains(&q)).take(MAX_ROWS).collect();
+    let all = &cache.as_ref().ok_or(Failure::Arcade)?.1;
+    let mut rows: Vec<_> = all.iter().filter(|r| format!("{} {}",r.title,r.detail).to_lowercase().contains(&q)).cloned().collect();
     rows.sort_by_key(|r| r.title.to_lowercase());
+    rows.truncate(MAX_ROWS);
     Ok(rows)
 }
 fn wait_for_player(code: &str, before: &Value, expected: Option<&str>) -> Result<(), Failure> {
@@ -580,6 +803,49 @@ mod tests {
         );
     }
 
+    #[test] fn mixed_results_scroll_and_preserve_action_type() {
+        let mut search = Search::default();
+        for n in 0..7 {
+            search.rows.push(Item::new(0,format!("Movie {n}"),String::new(),play(format!("m{n}")),String::new()));
+        }
+        search.rows.push(Item::new(1,"Series".into(),String::new(),Action::Series("s".into()),String::new()));
+        search.rows.push(game(&format!("{ROOT}SNES/Example.sfc")).unwrap());
+        assert_eq!(search.groups(),vec![vec![0,1,2],vec![7],vec![8],vec![3,4,5],vec![6]]);
+        assert_eq!(search.preview(),vec![0,7,8]);
+        assert_eq!(search.move_result(7,true),Some(8));
+        assert_eq!(search.page,1);
+        assert!(matches!(&search.rows[8].action,Action::Game { .. }));
+        assert_eq!(search.move_result(8,false),Some(7));
+    }
+    #[test] fn typed_query_debounces_and_clear_discards_results() {
+        let mut search = Search::default();
+        search.edit(Keyboard::Query);
+        assert!(!search.key(0));
+        assert_eq!(search.query,crate::state::KEYS[0]);
+        assert!(search.pending_query.is_some());
+        assert!(!search.busy);
+        search.clear_query();
+        assert!(search.query.is_empty());
+        assert!(search.draft.is_empty());
+        assert!(search.pending_query.is_none());
+        assert!(search.rows.is_empty());
+    }
+    #[test] fn stale_results_cannot_replace_newer_input() {
+        let mut search = Search::default();
+        search.query = "old".into();
+        let (tx,rx) = mpsc::channel();
+        search.rx = Some(rx);
+        search.busy = true;
+        search.queue_query("new".into());
+        let old = Item::new(0,"Old result".into(),String::new(),play("old".into()),String::new());
+        tx.send(Reply::Partial(vec![old.clone()])).ok().unwrap();
+        tx.send(Reply::Rows(vec![old],"1 result".into(),None)).ok().unwrap();
+        search.poll(false,false);
+        assert!(search.rows.is_empty());
+        assert_eq!(search.query,"new");
+        assert!(search.pending_query.is_some());
+        assert!(!search.busy);
+    }
     #[test] fn sport_and_arcade() {
         let v=json!({"g":[{"k":"1","h":"A","a":"B","st":1,"w":true},{"k":"2","h":"A","a":"C","st":2,"w":true}]});
         assert_eq!(sports(&v,"A").unwrap().len(),1);
