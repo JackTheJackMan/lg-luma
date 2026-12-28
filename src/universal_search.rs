@@ -38,6 +38,7 @@ pub enum Keyboard { Query, Pair }
 enum Job { Pair, Search(usize, String), Episodes(String), Play(Action, Option<String>), Artwork(Vec<(usize, String)>) }
 enum Reply { Rows(Vec<Item>, String), Poster(usize, Option<Arc<Artwork>>), Finished, Paired, Error(Failure), Launched }
 #[derive(Clone, Copy)]
+#[derive(Debug)]
 enum Failure { Pair, Locked, Offline, Loading, Invalid, Arcade, Launch, Hdmi }
 impl Failure {
     fn message(self) -> &'static str {
