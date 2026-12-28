@@ -894,6 +894,7 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
         | Overlay::WidgetOptions { .. }
         | Overlay::WidgetCatalog { .. }
         | Overlay::Keyboard
+        | Overlay::UniversalSearch
         | Overlay::WallpaperUpload
         | Overlay::TileEditor
         | Overlay::WebAccessPair
@@ -948,6 +949,7 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
                 delete_confirmation(&mut out, state, assets, id)
             }
             Overlay::Keyboard => keyboard(&mut out, state, assets),
+            Overlay::UniversalSearch => universal_search(&mut out, state, assets),
             Overlay::WallpaperUpload => wallpaper_upload(&mut out, state, assets),
             Overlay::TileEditor => tile_editor(&mut out, state, assets),
             Overlay::WebAccessPair => web_access_pair(&mut out, state, assets),
@@ -1001,7 +1003,8 @@ fn header(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) 
         .iter()
         .filter(|input| state.preferences.input_visible(input))
         .collect();
-    let available = 1836. - clock_width - 32. - 84.;
+    let search_width = if state.page == Page::Home { 80. } else { 0. };
+    let available = 1836. - clock_width - 32. - 84. - search_width;
     let max_width = ((available - inputs.len().saturating_sub(1) as f32 * 10.)
         / inputs.len().max(1) as f32)
         .min(240.);
@@ -1050,6 +1053,14 @@ fn header(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) 
         }
         out.control(target, rect, false);
         x += width + 10.;
+    }
+    if state.page == Page::Home {
+        let rect = Rect::new(1836. - clock_width - 76., 48., 64., 64.);
+        let focused = state.focus == Target::UniversalSearch;
+        out.glass(rect, 32.);
+        if focused { out.ring(rect, 32.); }
+        out.icon(assets, "search", rect.inset(18.), WHITE);
+        out.control(Target::UniversalSearch, rect, false);
     }
     let (target, rect, label) = (
         Target::SettingsMenu,
@@ -6106,5 +6117,107 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// TV-native search: the same glass, focus, font and remote geometry as Home.
+fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
+    use crate::universal_search::{CATEGORIES, Keyboard, PAGE_SIZE};
+    let search = &state.universal;
+    let panel = Rect::new(84., 112., 1752., 880.);
+    out.modal = Some(panel);
+    out.shadow(panel, 32., 90., 20., 0.55);
+    out.glass(panel, 32.);
+    out.border(panel, 32., 1., c(0xffffff, 0.18));
+    let button = |out: &mut Scene, target: Target, label: &str, rect: Rect, selected: bool| {
+        let focused = state.focus == target;
+        out.pill(rect, focused, selected);
+        let (label, style) = assets.fit_line(label, text(24., 550, -0.02), rect.w - 24., 15.);
+        out.text(label, Rect::new(rect.x + 12., rect.y + (rect.h - 30.) / 2., rect.w - 24., 30.),
+            style, if focused { c(0x1b2532, 1.) } else { WHITE }, true);
+        out.control(target, rect, false);
+    };
+    out.text("Universal Search", Rect::new(126., 142., 1200., 64.), text(44., 550, -0.04), WHITE, false);
+    if search.launching {
+        out.text("Starting on Firestick…", Rect::new(126., 380., 1668., 65.), text(38., 500, -0.02), WHITE, true);
+        out.text("HDMI 2 will open only after the launch is accepted.", Rect::new(126., 458., 1668., 50.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
+        return;
+    }
+    if let Some(item) = &search.confirm {
+        out.text("Launch on Firestick?", Rect::new(126., 304., 1668., 64.), text(38., 550, -0.02), WHITE, true);
+        let (title, style) = assets.fit_line(&item.title, text(32., 500, -0.02), 1550., 18.);
+        out.text(title, Rect::new(156., 390., 1608., 60.), style, WHITE, true);
+        out.text("This may replace active playback or gameplay.", Rect::new(126., 470., 1668., 56.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
+        button(out, Target::SearchCancel, "Cancel", Rect::new(560., 600., 370., 74.), false);
+        button(out, Target::SearchConfirm, "Launch · HDMI 2", Rect::new(990., 600., 370., 74.), false);
+        return;
+    }
+    if let Some(field) = search.keyboard {
+        let pair = field == Keyboard::Pair;
+        let label = if pair { "Enter the 4-digit code shown in IPVIO Phone Search" } else { "Search movies, series, channels, programmes, sport and games" };
+        out.text(label, Rect::new(126., 245., 1668., 50.), text(28., 500, -0.02), c(0xd0ddeb, 1.), false);
+        let display = if pair { "•".repeat(search.draft.len()) } else { search.draft.clone() };
+        out.glass(Rect::new(126., 307., 1668., 78.), 39.);
+        out.text(display, Rect::new(157., 328., 1606., 48.), text(34., 500, -0.02), WHITE, false);
+        for (i,key) in KEYS.iter().enumerate() {
+            if pair && (i < 26 || i == 36) { continue; }
+            let rect = Rect::new(126. + (i % 10) as f32 * 168., 423. + (i / 10) as f32 * 91., 151., 74.);
+            button(out, Target::SearchKey(i), key, rect, false);
+        }
+        out.text(&search.status, Rect::new(126., 829., 1300., 52.), text(22., 400, 0.), c(0xd0ddeb, 1.), false);
+        button(out, Target::SearchCancel, "Cancel", Rect::new(1500., 835., 294., 66.), false);
+        return;
+    }
+    let q = if search.query.is_empty() { "Enter search terms" } else { &search.query };
+    button(out, Target::SearchQuery, q, Rect::new(126., 224., 990., 74.), false);
+    button(out, Target::SearchPair, if search.paired() { "IPVIO paired" } else { "Pair IPVIO" }, Rect::new(1134., 224., 292., 74.), false);
+    button(out, Target::SearchRetry, "Retry", Rect::new(1444., 224., 178., 74.), false);
+    button(out, Target::CloseDialog, "Close", Rect::new(1640., 224., 154., 74.), false);
+    for (i,label) in CATEGORIES.iter().enumerate() {
+        button(out, Target::SearchTab(i), label, Rect::new(126. + i as f32 * 240., 322., 228., 62.), i == search.category);
+    }
+    let top = if let Some(detail) = &search.detail {
+        let (label, style) = assets.fit_line(detail, text(25., 550, -0.02), 900., 16.);
+        out.text(label, Rect::new(126., 398., 900., 44.), style, WHITE, false);
+        button(out, Target::SearchSeason(-1), "‹ Season", Rect::new(1050., 394., 230., 54.), false);
+        out.text(format!("Season {}",search.season.unwrap_or(0)), Rect::new(1288., 406., 250., 38.), text(24., 500, 0.), WHITE, true);
+        button(out, Target::SearchSeason(1), "Season ›", Rect::new(1550., 394., 244., 54.), false);
+        462.
+    } else { 407. };
+    let visible = search.visible();
+    let page = search.page;
+    let start = page * PAGE_SIZE;
+    for (column,index) in visible.iter().skip(start).take(PAGE_SIZE).enumerate() {
+        let item = &search.rows[*index];
+        let rect = Rect::new(126. + column as f32 * 280., top, 258., 386.);
+        let target = Target::SearchItem(*index);
+        let focused = state.focus == target;
+        out.glass(rect, 22.);
+        if let Some(art) = &item.artwork {
+            out.draw.push(Draw::AppImage(art.clone(), Rect::new(rect.x + 9., rect.y + 9., rect.w - 18., 254.), 15., WHITE));
+        } else {
+            let placeholder = Rect::new(rect.x + 9., rect.y + 9., rect.w - 18., 254.);
+            out.draw.push(Draw::RoundedGradient(placeholder, 15., c(0x344961, 1.), c(0x192331, 1.)));
+            out.icon(assets, "search", Rect::new(rect.x + 96., rect.y + 84., 66., 66.), c(0xd8e9ff, 0.7));
+            out.text(CATEGORIES[search.category], Rect::new(rect.x + 10., rect.y + 166., rect.w - 20., 36.), text(22., 500, 0.), WHITE, true);
+        }
+        let (title, style) = assets.fit_line(&item.title, text(23., 550, -0.02), rect.w - 26., 15.);
+        out.text(title, Rect::new(rect.x + 13., rect.y + 276., rect.w - 26., 40.), style, WHITE, false);
+        // Detail can span two short lines within the card.
+        let (sub, style) = assets.fit_line(&item.detail, text(18., 400, -0.02), rect.w - 26., 13.);
+        out.text(sub, Rect::new(rect.x + 13., rect.y + 322., rect.w - 26., 40.), style, c(0xb9cce0, 1.), false);
+        if focused { out.ring(rect, 22.); }
+        out.control(target, rect, false);
+    }
+    let last = visible.len().saturating_sub(1) / PAGE_SIZE;
+    let footer = if let Target::SearchItem(i) = &state.focus {
+        search.rows.get(*i).map(|item| format!("{} · {}", item.title, item.detail)).unwrap_or_else(|| search.status.clone())
+    } else { search.status.clone() };
+    let (footer, style) = assets.fit_line(&footer, text(23., 400, 0.), 1010., 18.);
+    out.text(footer, Rect::new(126., 895., 1030., 55.), style, c(0xd0ddeb, 1.), false);
+    if !visible.is_empty() {
+        button(out, Target::SearchPage(-1), "‹ Previous", Rect::new(1160., 885., 210., 62.), false);
+        out.text(format!("{} / {}",page + 1,last + 1), Rect::new(1384., 900., 172., 40.), text(24., 500, 0.), WHITE, true);
+        button(out, Target::SearchPage(1), "Next ›", Rect::new(1570., 885., 224., 62.), false);
     }
 }

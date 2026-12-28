@@ -45,6 +45,7 @@ mod tile_editor;
 #[path = "tv-remote.rs"]
 mod tv_remote;
 mod update;
+mod universal_search;
 mod vector;
 mod view;
 mod wallpaper_cycle;

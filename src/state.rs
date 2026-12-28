@@ -101,6 +101,17 @@ pub enum Page {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Target {
+    UniversalSearch,
+    SearchQuery,
+    SearchPair,
+    SearchRetry,
+    SearchTab(usize),
+    SearchItem(usize),
+    SearchPage(i32),
+    SearchSeason(i32),
+    SearchKey(usize),
+    SearchConfirm,
+    SearchCancel,
     MarketSymbol(HomeWidget),
     StockSearch,
     MapperSearch,
@@ -246,6 +257,7 @@ pub struct Control {
 
 #[derive(Clone, Debug)]
 pub enum Overlay {
+    UniversalSearch,
     WhatsNew {
         page: usize,
         indicator_from: crate::whats_new::Indicators,
@@ -423,6 +435,7 @@ pub const KEYS: [&str; 40] = [
 ];
 
 pub struct State {
+    pub universal: crate::universal_search::Search,
     pub widget_position_cell: usize,
     pub active_weather: HomeWidget,
     pub extra_weather: Vec<weather::Weather>,
@@ -519,6 +532,7 @@ impl State {
     }
     pub fn new(preferences: Preferences) -> Self {
         Self {
+            universal: Default::default(),
             page: Page::Home,
             focus: Target::Nav(0),
             inventory: Inventory::default(),
@@ -720,6 +734,15 @@ impl State {
     }
 
     pub fn tick(&mut self) {
+        let open = matches!(self.overlay, Some(Overlay::UniversalSearch));
+        let safe_refresh = matches!(self.focus, Target::SearchQuery | Target::SearchRetry | Target::SearchTab(_));
+        let (dirty, close) = self.universal.poll(open, safe_refresh);
+        self.dirty |= dirty && open;
+        if close && open {
+            self.overlay = None;
+            self.focus = Target::UniversalSearch;
+            self.panel_started = None;
+        }
         let now = Instant::now();
         let goal = if self.page == Page::Apps { 1. } else { 0. };
         let dt = now
@@ -889,6 +912,7 @@ impl State {
     }
 
     pub fn open(&mut self, index: usize) {
+        self.universal.dismiss();
         self.stock_search = Default::default();
         self.buttons.leave();
         self.weather.cancel_search();
@@ -1691,6 +1715,7 @@ impl State {
                 self.overlay,
                 Some(
                     Overlay::WebAccessPair
+                        | Overlay::UniversalSearch
                         | Overlay::GuestWifi { .. }
                         | Overlay::TileEditor
                         | Overlay::WallpaperUpload
@@ -2342,6 +2367,7 @@ impl State {
         // Navigation is defined on the left-to-right layout; a mirrored scene
         // swaps what Left and Right mean on screen. The Latin on-screen
         // keyboard keeps its left-to-right keys.
+        if matches!(self.overlay, Some(Overlay::UniversalSearch)) && self.universal.launching { return vec![]; }
         let screen_direction = direction;
         let swap = self.layout_rtl() && !matches!(self.overlay, Some(Overlay::Keyboard));
         let direction = match direction {
@@ -2553,7 +2579,7 @@ impl State {
             }
             if matches!(
                 self.focus,
-                Target::Input(_) | Target::InputsMenu | Target::SettingsMenu
+                Target::Input(_) | Target::InputsMenu | Target::SettingsMenu | Target::UniversalSearch
             ) {
                 let mut targets: Vec<_> = self
                     .inventory
@@ -2562,6 +2588,7 @@ impl State {
                     .filter(|input| self.preferences.input_visible(input))
                     .map(|input| Target::Input(input.id.clone()))
                     .collect();
+                if self.page == Page::Home { targets.push(Target::UniversalSearch); }
                 targets.push(Target::SettingsMenu);
                 let index = targets
                     .iter()
@@ -4590,6 +4617,65 @@ impl State {
     }
 
     pub fn activate(&mut self) -> Vec<Effect> {
+        use crate::universal_search::Keyboard;
+        if matches!(self.overlay, Some(Overlay::UniversalSearch)) {
+            if self.universal.launching { return vec![]; }
+            if self.universal.keyboard.is_some() {
+                match self.focus.clone() {
+                    Target::SearchKey(i) => {
+                        if self.universal.key(i) { self.focus = Target::SearchQuery; }
+                    }
+                    Target::SearchCancel => { self.universal.back(); self.focus = Target::SearchQuery; }
+                    _ => {}
+                }
+            } else if self.universal.confirm.is_some() {
+                match self.focus.clone() {
+                    Target::SearchConfirm => { self.universal.confirm_launch(); self.focus = Target::SearchQuery; }
+                    Target::SearchCancel => { self.universal.back(); self.focus = Target::SearchQuery; }
+                    _ => {}
+                }
+            } else {
+                match self.focus.clone() {
+                    Target::SearchQuery if !self.universal.busy => {
+                        self.universal.edit(Keyboard::Query);
+                        self.focus = Target::SearchKey(0);
+                    }
+                    Target::SearchPair if !self.universal.busy => {
+                        self.universal.edit(Keyboard::Pair);
+                        self.focus = Target::SearchKey(26);
+                    }
+                    Target::SearchRetry => self.universal.search(),
+                    Target::SearchTab(i) => self.universal.set_category(i),
+                    Target::SearchItem(i) => {
+                        self.universal.select(i);
+                        if self.universal.confirm.is_some() { self.focus = Target::SearchCancel; }
+                        else if self.universal.detail.is_some() { self.focus = Target::SearchQuery; }
+                    }
+                    Target::SearchPage(delta) => self.universal.change_page(delta),
+                    Target::SearchSeason(delta) => {
+                        let seasons = self.universal.seasons();
+                        if !seasons.is_empty() {
+                            let index = seasons.iter().position(|s| Some(*s) == self.universal.season).unwrap_or(0);
+                            let next = (index as i32 + delta).clamp(0, seasons.len() as i32 - 1) as usize;
+                            self.universal.season = Some(seasons[next]);
+                            self.universal.page = 0;
+                        }
+                    }
+                    Target::CloseDialog => return self.back(),
+                    _ => {}
+                }
+            }
+            self.dirty = true;
+            return vec![];
+        }
+        if self.focus == Target::UniversalSearch && self.page == Page::Home {
+            self.overlay = Some(Overlay::UniversalSearch);
+            self.focus = Target::SearchQuery;
+            self.universal.search();
+            self.animate_panel();
+            self.dirty = true;
+            return vec![];
+        }
         if let Some(Overlay::WhatsNew {
             page, confirming, ..
         }) = self.overlay
@@ -5712,6 +5798,18 @@ impl State {
     }
 
     pub fn back(&mut self) -> Vec<Effect> {
+        if matches!(self.overlay, Some(Overlay::UniversalSearch)) {
+            self.pointer = false;
+            self.dirty = true;
+            if self.universal.back() {
+                if !self.universal.launching { self.focus = Target::SearchQuery; }
+            } else {
+                self.overlay = None;
+                self.focus = Target::UniversalSearch;
+                self.panel_started = None;
+            }
+            return vec![];
+        }
         self.pointer = false;
         self.dirty = true;
         if let Some(Overlay::WhatsNew {

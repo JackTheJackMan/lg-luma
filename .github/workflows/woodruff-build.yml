@@ -37,6 +37,9 @@ jobs:
             libsdl2-dev pkg-config woff2 python3-fonttools
       - name: Generate native assets
         run: pnpm assets
+      - name: Universal Search contract tests
+        if: github.ref_name == 'woodruff/universal-search'
+        run: cargo test --locked --bin luma universal_search::tests
       - name: Set up the webOS SDK
         run: pnpm sdk
       - name: Cross-build and verify the test IPK
@@ -47,7 +50,7 @@ jobs:
       - name: Upload test IPK and checksum
         uses: actions/upload-artifact@v7
         with:
-          name: luma-pr-${{ github.ref_name }}-${{ github.sha }}
+          name: luma-pr-${{ github.sha }}
           if-no-files-found: error
           retention-days: 14
           overwrite: true
