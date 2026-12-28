@@ -39,7 +39,7 @@ enum Job { Pair, Search(usize, String), Episodes(String), Play(Action, Option<St
 enum Reply { Rows(Vec<Item>, String), Poster(usize, Option<Arc<Artwork>>), Finished, Paired, Error(Failure), Launched }
 #[derive(Clone, Copy)]
 #[derive(Debug)]
-enum Failure { Pair, Locked, Offline, Loading, Invalid, Arcade, Launch, Hdmi }
+enum Failure { Pair, Locked, Offline, Loading, Invalid, Arcade, ArcadeService, ArcadeAdapter, Launch, Hdmi }
 impl Failure {
     fn message(self) -> &'static str {
         match self {
@@ -48,7 +48,9 @@ impl Failure {
             Self::Offline => "IPVIO is offline. Open Phone Search on the Firestick, then Retry.",
             Self::Loading => "IPVIO is loading its catalogue. Retry shortly.",
             Self::Invalid => "The service returned an unexpected response. Retry.",
-            Self::Arcade => "Arcade unavailable. Check the TV's authorised ADB client and Firestick connection.",
+            Self::Arcade => "Arcade catalogue scan did not complete.",
+            Self::ArcadeService => "The TV service could not run the Arcade adapter.",
+            Self::ArcadeAdapter => "Arcade adapter failed. Check Firestick connectivity.",
             Self::Launch => "Launch was not confirmed. HDMI has not been switched.",
             Self::Hdmi => "Launch accepted, but HDMI switching failed. Select HDMI 2 manually.",
         }
@@ -463,9 +465,24 @@ fn hdmi() -> Result<(), Failure> {
     if serde_json::from_str::<Value>(output.trim()).ok().and_then(|v| v["returnValue"].as_bool()) == Some(true) { Ok(()) } else { Err(Failure::Hdmi) }
 }
 fn quote(s: &str) -> String { format!("'{}'",s.replace('\'',"'\\''")) }
+fn arcade_bridge_command(command: &str) -> String {
+    let encoded = command.bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("");
+
+    format!("/usr/bin/python /media/developer/woodruff/firestick/arcade-search.py {encoded}")
+}
+
 fn adb(command: &str) -> Result<String, Failure> {
-    let shell = format!("a=$(command -v adb 2>/dev/null); [ -x \"$a\" ] || a=/media/developer/woodruff/firestick/adb; [ -x \"$a\" ] || exit 1; command -v timeout >/dev/null || exit 1; if timeout 1 /bin/sh -c true >/dev/null 2>&1; then flag=; elif timeout -t 1 /bin/sh -c true >/dev/null 2>&1; then flag=-t; else exit 1; fi; timeout $flag 4 \"$a\" connect 192.168.1.235:5555 >/dev/null 2>&1; timeout $flag 8 \"$a\" -s 192.168.1.235:5555 shell {}",quote(command));
-    host(&shell).map_err(|_| Failure::Arcade)
+    let output = host(&arcade_bridge_command(command))
+        .map_err(|_| Failure::ArcadeService)?;
+
+    if output.lines().any(|line| line.trim() == "WOODRUFF_BRIDGE_ERROR") {
+        return Err(Failure::ArcadeAdapter);
+    }
+
+    Ok(output)
 }
 fn core(system: &str) -> Option<&'static str> {
     Some(match system {
@@ -556,6 +573,13 @@ mod tests {
         assert!(state.overlay.is_none());
         assert_eq!(state.focus, Target::UniversalSearch);
     }
+    #[test] fn arcade_bridge_encodes_shell_input() {
+        assert_eq!(
+            arcade_bridge_command("a'b"),
+            "/usr/bin/python /media/developer/woodruff/firestick/arcade-search.py 612762"
+        );
+    }
+
     #[test] fn sport_and_arcade() {
         let v=json!({"g":[{"k":"1","h":"A","a":"B","st":1,"w":true},{"k":"2","h":"A","a":"C","st":2,"w":true}]});
         assert_eq!(sports(&v,"A").unwrap().len(),1);
