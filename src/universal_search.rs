@@ -1,6 +1,6 @@
 //! Woodruff Home Universal Search. No credentials or catalogue are written to disk.
 use serde_json::Value;
-use std::{io::Read, sync::{Arc, Mutex, OnceLock, mpsc}, time::{Duration, Instant}};
+use std::{collections::HashSet, io::Read, sync::{Arc, Mutex, OnceLock, mpsc}, time::{Duration, Instant}};
 use crate::app_artwork::Artwork;
 
 pub const CATEGORIES: [&str; 8] = ["Movies", "Series", "Live TV", "On now", "Upcoming", "Sport", "Arcade", "ROG Ally"];
@@ -46,8 +46,8 @@ impl Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keyboard { Query, Pair }
 #[derive(Clone)]
-enum Job { Pair, Search(String, bool), AllyPlatforms, AllyLibrary(String, usize), Episodes(String), Play(Action, Option<String>), Artwork(Vec<(usize, String)>) }
-enum Reply { Library(Vec<Item>, usize, usize), Partial(Vec<Item>), Rows(Vec<Item>, String, Option<Failure>), Poster(usize, Option<Arc<Artwork>>), Finished, Paired, Error(Failure), Launched }
+enum Job { Pair, Search(String, bool), AllyPlatforms, AllyLibrary(String, usize), Episodes(String), Play(Action, Option<String>), Artwork(Vec<String>) }
+enum Reply { Library(Vec<Item>, usize, usize), Partial(Vec<Item>), Rows(Vec<Item>, String, Option<Failure>), Poster(String, Option<Arc<Artwork>>), Finished, Paired, Error(Failure), Launched }
 #[derive(Clone, Copy)]
 #[derive(Debug)]
 enum Failure { Pair, Locked, Offline, Loading, Invalid, Arcade, ArcadeService, ArcadeAdapter, Launch, Hdmi, AllyOffline, AllyLaunch, AllyUnconfirmed, AllyHdmi, AllySwitchBlocked }
@@ -67,7 +67,7 @@ impl Failure {
             Self::AllyOffline => "ROG Ally unavailable. Check the Ally and TV bridge.",
             Self::AllyLaunch => "Ally launch rejected. Close any active game and check Playnite.",
             Self::AllyUnconfirmed => "Ally launch was not confirmed. Check HDMI 3 before retrying.",
-            Self::AllySwitchBlocked => "Switch stopped safely. Save and close the current game, then retry.",
+            Self::AllySwitchBlocked => "The previous game did not exit normally. No game was force-closed. Retry when it is ready.",
             Self::AllyHdmi => "Ally reported a game start. Select HDMI 3 manually if needed.",
         }
     }
@@ -99,6 +99,9 @@ pub struct Search {
     pub launching_ally: bool,
     pub status: String,
     rx: Option<mpsc::Receiver<Reply>>,
+    // Artwork has its own channel: poster loading cannot replace a search or launch receiver.
+    art_rx: Option<mpsc::Receiver<Reply>>,
+    art_attempted: HashSet<String>,
     refreshed: Instant,
     retry_after: Option<Instant>,
     pending_query: Option<Instant>,
@@ -110,7 +113,7 @@ impl Default for Search {
         Self { arcade_mode: false, arcade_from_dock: false, legacy_requested: false, library_key: None, library_offset: 0, library_total: 0, query: String::new(), draft: String::new(), code: String::new(), verified: false,
             keyboard: None, rows: vec![], page: 0, offsets: [0; CATEGORIES.len()], detail: None,
             previous_rows: vec![], previous_page: 0, previous_offsets: [0; CATEGORIES.len()], season: None, confirm: None, busy: false, launching: false, launching_ally: false,
-            status: String::new(), rx: None, refreshed: Instant::now(), retry_after: None, pending_query: None, discard_search: false, partial_ready: false }
+            status: String::new(), rx: None, art_rx: None, art_attempted: HashSet::new(), refreshed: Instant::now(), retry_after: None, pending_query: None, discard_search: false, partial_ready: false }
     }
 }
 impl Search {
@@ -209,6 +212,7 @@ impl Search {
         self.season = None;
         self.confirm = None;
         self.rows.clear();
+        self.reset_artwork_requests();
         self.reset_scroll();
         // A running network search is allowed to finish, but its results cannot
         // overwrite newer input. Artwork work can be discarded immediately.
@@ -229,6 +233,7 @@ impl Search {
         self.season = None;
         self.confirm = None;
         self.rows.clear();
+        self.reset_artwork_requests();
         self.reset_scroll();
         self.rx = None;
         self.busy = false;
@@ -425,24 +430,48 @@ impl Search {
         if old_page != self.page || old_offset != self.offsets[category] { self.load_artwork(); }
         true
     }
+    fn reset_artwork_requests(&mut self) {
+        self.art_rx = None;
+        self.art_attempted.clear();
+    }
+    fn replace_rows(&mut self, mut rows: Vec<Item>) {
+        for item in &mut rows {
+            if !item.poster.is_empty() && item.artwork.is_none() {
+                if let Some(old) = self.rows.iter().find(|old| old.poster == item.poster && old.artwork.is_some()) {
+                    item.artwork = old.artwork.clone();
+                }
+            }
+        }
+        self.rows = rows;
+    }
+    fn apply_artwork(&mut self, key: &str, artwork: Option<Arc<Artwork>>) {
+        if let Some(art) = artwork {
+            for row in &mut self.rows {
+                if row.poster == key { row.artwork = Some(art.clone()); }
+            }
+        }
+    }
     fn load_artwork(&mut self) {
-        if self.busy || self.launching { return; }
+        if self.launching || self.art_rx.is_some() || self.pending_query.is_some() { return; }
         let mut indices: Vec<_> = self.window().into_iter().flatten().collect();
         if self.keyboard == Some(Keyboard::Query) {
             for i in self.preview() {
                 if !indices.contains(&i) { indices.push(i); }
             }
         }
-        let posters: Vec<_> = indices.into_iter().filter_map(|i| {
+        let mut posters = Vec::new();
+        for i in indices {
             let item = &self.rows[i];
-            (!item.poster.is_empty() && item.artwork.is_none()).then(|| (i,item.poster.clone()))
-        }).collect();
+            if !item.poster.is_empty() && item.artwork.is_none() && self.art_attempted.insert(item.poster.clone()) {
+                posters.push(item.poster.clone());
+            }
+        }
         if posters.is_empty() { return; }
         let (tx,rx) = mpsc::channel();
-        self.rx = Some(rx);
-        let _ = std::thread::Builder::new().name("woodruff-artwork".into()).spawn(move || {
+        self.art_rx = Some(rx);
+        if std::thread::Builder::new().name("woodruff-artwork".into()).spawn(move || {
             run(Job::Artwork(posters),"",tx);
-        });
+        }).is_err() { self.art_rx = None; }
     }
     pub fn dismiss(&mut self) {
         if self.launching { return; }
@@ -453,6 +482,7 @@ impl Search {
         self.discard_search = false;
         self.partial_ready = false;
         self.rx = None;
+        self.reset_artwork_requests();
         self.busy = false;
     }
     fn start(&mut self, job: Job) {
@@ -461,6 +491,7 @@ impl Search {
         self.busy = true;
         self.partial_ready = false;
         self.launching = matches!(&job, Job::Play(..));
+        if self.launching || matches!(&job, Job::AllyLibrary(..) | Job::Episodes(_)) { self.reset_artwork_requests(); }
         self.launching_ally = matches!(&job, Job::Play(Action::AllyGame { .. }, _));
         self.status = if self.launching_ally { "Starting on ROG Ally…" } else if self.launching { "Starting on Firestick…" } else { "Searching…" }.into();
         self.refreshed = Instant::now();
@@ -497,8 +528,9 @@ impl Search {
             match reply {
                 Reply::Partial(rows) => {
                     if !self.discard_search && !rows.is_empty() {
-                        self.rows = rows;
+                        self.replace_rows(rows);
                         self.partial_ready = true;
+                        self.load_artwork();
                         self.status = format!("{} results · Checking other sources…",self.rows.len());
                     }
                 }
@@ -507,11 +539,12 @@ impl Search {
                     self.busy = false;
                     self.partial_ready = false;
                     if self.discard_search { self.discard_search = false; continue; }
-                    self.rows = rows;
+                    self.replace_rows(rows);
                     self.library_offset = offset;
                     self.library_total = total;
                     self.status = format!("{} games in this collection", total);
                     self.reset_scroll();
+                    self.load_artwork();
                 }
                 Reply::Rows(rows, status, auth_failure) => {
                     self.rx = None;
@@ -522,13 +555,12 @@ impl Search {
                         self.discard_search = false;
                         continue;
                     }
-                    self.rows = rows;
+                    self.replace_rows(rows);
                     self.status = status;
                     if self.detail.is_some() { self.season = self.seasons().first().copied(); }
                     self.load_artwork();
                 }
-                Reply::Poster(i, artwork) => if let Some(row) = self.rows.get_mut(i) { row.artwork = artwork; },
-                Reply::Finished => { self.rx = None; self.busy = false; }
+                Reply::Poster(..) | Reply::Finished => {}, // artwork is received separately below
                 Reply::Paired => {
                     self.rx = None; self.busy = false; self.verified = true;
                     if open { self.search(); }
@@ -542,6 +574,15 @@ impl Search {
                 }
             }
         }
+        while let Some(rx) = &self.art_rx {
+            match rx.try_recv() {
+                Ok(Reply::Poster(key, artwork)) => { self.apply_artwork(&key, artwork); dirty = true; }
+                Ok(Reply::Finished) | Err(mpsc::TryRecvError::Disconnected) => { self.art_rx = None; break; }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(_) => {},
+            }
+        }
+        if open && !self.launching && !self.discard_search { self.load_artwork(); }
         if open && !self.busy && !self.launching
             && self.pending_query.is_some_and(|deadline| Instant::now() >= deadline) {
             self.search();
@@ -712,7 +753,7 @@ fn run(job: Job, code: &str, tx: mpsc::Sender<Reply>) {
             return;
         }
         Job::Artwork(posters) => {
-            for (i,url) in posters { if tx.send(Reply::Poster(i,poster(&url))).is_err() { return; } }
+            for url in posters { let art = poster(&url); if tx.send(Reply::Poster(url,art)).is_err() { return; } }
             let _ = tx.send(Reply::Finished);
             return;
         }
@@ -1083,6 +1124,38 @@ mod tests {
         assert!(matches!(effects.as_slice(), [crate::state::Effect::Launch(id)] if id=="com.woodruff.arcade"));
         assert!(state.overlay.is_none());
         assert_eq!(state.focus,Target::DockApp("com.woodruff.arcade".into()));
+    }
+    #[test] fn artwork_updates_by_key_without_stealing_search_channel() {
+        let mut search = Search::default();
+        let a = "https://example.invalid/a.jpg".to_owned();
+        let b = "https://example.invalid/b.jpg".to_owned();
+        search.rows = vec![Item::new(0,"A".into(),String::new(),play("a".into()),a.clone())];
+        let art = Arc::new(Artwork { key:"widget-image:test".into(), pixels:image::RgbaImage::new(2,2), backdrop:[[0;3];2] });
+        let (main_tx,main_rx) = mpsc::channel();
+        search.rx = Some(main_rx);
+        search.busy = true;
+        let (art_tx,art_rx) = mpsc::channel();
+        search.art_rx = Some(art_rx);
+        search.art_attempted.insert(a.clone());
+        search.art_attempted.insert(b.clone());
+        main_tx.send(Reply::Partial(vec![Item::new(0,"B".into(),String::new(),play("b".into()),b.clone()), Item::new(0,"A".into(),String::new(),play("a".into()),a.clone())])).unwrap();
+        art_tx.send(Reply::Poster(a.clone(),Some(art.clone()))).unwrap();
+        search.poll(true,false);
+        assert!(search.busy && search.rx.is_some());
+        assert!(search.rows[0].artwork.is_none());
+        assert!(search.rows[1].artwork.is_some());
+        search.replace_rows(vec![Item::new(0,"A".into(),String::new(),play("a".into()),a)]);
+        assert!(search.rows[0].artwork.is_some());
+    }
+    #[test] fn library_reply_queues_visible_artwork() {
+        let mut search = Search::default();
+        let (tx,rx) = mpsc::channel();
+        search.rx = Some(rx); search.busy = true;
+        let key = "invalid-test-poster".to_owned();
+        tx.send(Reply::Library(vec![Item::new(7,"Game".into(),String::new(),Action::AllyUnavailable,key.clone())],0,1)).unwrap();
+        search.poll(true,false);
+        assert!(search.art_attempted.contains(&key));
+        assert!(!search.busy);
     }
     #[test] fn endpoint_shapes() {
         let v=json!({"m":[{"id":"a","t":"Movie","p":"https://example.invalid/a.jpg"}],"s":[{"id":"b","t":"Series"}],"l":[{"id":"c","t":"Channel","np":"News"}]});
