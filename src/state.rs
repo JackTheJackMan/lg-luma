@@ -746,7 +746,7 @@ impl State {
         }
         if close && open {
             self.overlay = None;
-            self.focus = Target::UniversalSearch;
+            self.focus = self.search_return_target();
             self.panel_started = None;
         }
         let now = Instant::now();
@@ -4645,6 +4645,12 @@ impl State {
         }
     }
 
+    fn search_return_target(&self) -> Target {
+        if self.universal.arcade_mode {
+            if self.universal.arcade_from_dock { Target::DockApp("com.woodruff.arcade".into()) }
+            else { Target::App("com.woodruff.arcade".into()) }
+        } else { Target::UniversalSearch }
+    }
     pub fn activate(&mut self) -> Vec<Effect> {
         use crate::universal_search::Keyboard;
         if matches!(self.overlay, Some(Overlay::UniversalSearch)) {
@@ -4682,10 +4688,15 @@ impl State {
                         self.focus = Target::SearchKey(0);
                     }
                     Target::SearchPair if !self.universal.busy => {
-                        self.universal.edit(Keyboard::Pair);
-                        self.focus = Target::SearchKey(26);
+                        if self.universal.arcade_mode {
+                            self.universal.browse_consoles();
+                            self.focus = Target::SearchQuery;
+                        } else {
+                            self.universal.edit(Keyboard::Pair);
+                            self.focus = Target::SearchKey(26);
+                        }
                     }
-                    Target::SearchRetry => self.universal.search(),
+                    Target::SearchRetry => self.universal.retry(),
                     Target::SearchClear => {
                         self.universal.clear_query();
                         self.universal.edit(Keyboard::Query);
@@ -4697,6 +4708,12 @@ impl State {
                         else if self.universal.detail.is_some() { self.focus = Target::SearchQuery; }
                     }
                     Target::SearchSeason(delta) => {
+                        if self.universal.library_key.is_some() {
+                            self.universal.library_page(delta);
+                            self.focus = Target::SearchQuery;
+                            self.dirty = true;
+                            return vec![];
+                        }
                         let seasons = self.universal.seasons();
                         if !seasons.is_empty() {
                             let index = seasons.iter().position(|s| Some(*s) == self.universal.season).unwrap_or(0);
@@ -4708,13 +4725,21 @@ impl State {
                     _ => {}
                 }
             }
+            if self.universal.legacy_requested {
+                self.universal.legacy_requested = false;
+                self.universal.dismiss();
+                self.overlay = None;
+                self.focus = self.search_return_target();
+                self.panel_started = None;
+                return vec![Effect::Launch("com.woodruff.arcade".into())];
+            }
             self.dirty = true;
             return vec![];
         }
         if self.focus == Target::UniversalSearch && self.page == Page::Home {
             self.overlay = Some(Overlay::UniversalSearch);
             self.focus = Target::SearchQuery;
-            self.universal.search();
+            self.universal.open_mode(false, false);
             self.animate_panel();
             self.dirty = true;
             return vec![];
@@ -4845,6 +4870,13 @@ impl State {
                 return vec![Effect::Launch("com.palm.app.settings".into())];
             }
             Target::App(_) if self.managing_apps() && !self.launching => self.options(),
+            Target::App(ref id) | Target::DockApp(ref id) if id == "com.woodruff.arcade" && !self.launching && self.overlay.is_none() => {
+                let dock = matches!(self.focus, Target::DockApp(_));
+                self.overlay = Some(Overlay::UniversalSearch);
+                self.universal.open_mode(true, dock);
+                self.focus = Target::SearchQuery;
+                self.animate_panel();
+            }
             Target::App(id) | Target::DockApp(id) | Target::Input(id) if !self.launching => {
                 if matches!(self.overlay, Some(Overlay::Inputs)) {
                     self.back();
@@ -5848,7 +5880,7 @@ impl State {
                 if !self.universal.launching { self.focus = Target::SearchQuery; }
             } else {
                 self.overlay = None;
-                self.focus = Target::UniversalSearch;
+                self.focus = self.search_return_target();
                 self.panel_started = None;
             }
             return vec![];

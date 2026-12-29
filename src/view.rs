@@ -6137,19 +6137,23 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
             style, if focused { c(0x1b2532, 1.) } else { WHITE }, true);
         out.control(target, rect, false);
     };
-    out.text("Universal Search", Rect::new(126., 142., 1200., 64.), text(44., 550, -0.04), WHITE, false);
+    out.text(if search.arcade_mode { "Woodruff Arcade" } else { "Universal Search" }, Rect::new(126., 142., 1200., 64.), text(44., 550, -0.04), WHITE, false);
     if search.launching {
-        out.text("Starting on Firestick…", Rect::new(126., 380., 1668., 65.), text(38., 500, -0.02), WHITE, true);
-        out.text("HDMI 2 will open only after the launch is accepted.", Rect::new(126., 458., 1668., 50.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
+        let (heading, note) = if search.launching_ally {
+            ("Starting on ROG Ally…", "HDMI 3 will open only after the game starts.")
+        } else { ("Starting on Firestick…", "HDMI 2 will open only after the launch is accepted.") };
+        out.text(heading, Rect::new(126., 380., 1668., 65.), text(38., 500, -0.02), WHITE, true);
+        out.text(note, Rect::new(126., 458., 1668., 50.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
         return;
     }
     if let Some(item) = &search.confirm {
-        out.text("Launch on Firestick?", Rect::new(126., 304., 1668., 64.), text(38., 550, -0.02), WHITE, true);
+        let ally = matches!(&item.action, crate::universal_search::Action::AllyGame { .. });
+        out.text(if ally { "Launch on ROG Ally?" } else { "Launch on Firestick?" }, Rect::new(126., 304., 1668., 64.), text(38., 550, -0.02), WHITE, true);
         let (title, style) = assets.fit_line(&item.title, text(32., 500, -0.02), 1550., 18.);
         out.text(title, Rect::new(156., 390., 1608., 60.), style, WHITE, true);
-        out.text("This may replace active playback or gameplay.", Rect::new(126., 470., 1668., 56.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
+        out.text(if ally { "An existing Ally game must be closed first." } else { "This may replace active playback or gameplay." }, Rect::new(126., 470., 1668., 56.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
         button(out, Target::SearchCancel, "Cancel", Rect::new(560., 600., 370., 74.), false);
-        button(out, Target::SearchConfirm, "Launch · HDMI 2", Rect::new(990., 600., 370., 74.), false);
+        button(out, Target::SearchConfirm, if ally { "Launch · HDMI 3" } else { "Launch · HDMI 2" }, Rect::new(990., 600., 370., 74.), false);
         return;
     }
     if search.keyboard == Some(Keyboard::Pair) {
@@ -6169,11 +6173,11 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
     }
     let typing = search.keyboard == Some(Keyboard::Query);
     let q = if typing { &search.draft } else { &search.query };
-    let q = if q.is_empty() { "Search films, TV, sport or games" } else { q };
+    let q = if q.is_empty() { if search.arcade_mode { "Search your games" } else { "Search films, TV, sport or games" } } else { q };
     button(out, Target::SearchQuery, q, Rect::new(126., 224., 990., 74.), false);
     button(out, Target::SearchClear, "Clear", Rect::new(1130., 224., 132., 74.), false);
     if !typing {
-        button(out, Target::SearchPair, if search.paired() { "IPVIO paired" } else { "Pair IPVIO" }, Rect::new(1276., 224., 250., 74.), false);
+        button(out, Target::SearchPair, if search.arcade_mode { "Browse consoles" } else if search.paired() { "IPVIO paired" } else { "Pair IPVIO" }, Rect::new(1276., 224., 250., 74.), false);
         button(out, Target::SearchRetry, "Retry", Rect::new(1540., 224., 116., 74.), false);
         button(out, Target::CloseDialog, "Close", Rect::new(1670., 224., 124., 74.), false);
     }
@@ -6192,7 +6196,7 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
             out.draw.push(Draw::AppImage(art.clone(), image, 15., WHITE));
         } else {
             out.draw.push(Draw::RoundedGradient(image, 15., c(0x344961, 1.), c(0x192331, 1.)));
-            out.icon(assets, "search", Rect::new(image.x + (image.w-44.)/2., image.y + (image.h-44.)/2., 44., 44.), c(0xd8e9ff, 0.7));
+            out.icon(assets, if item.category >= 6 { "gaming" } else { "search" }, Rect::new(image.x + (image.w-44.)/2., image.y + (image.h-44.)/2., 44., 44.), c(0xd8e9ff, 0.7));
         }
         let text_x = image.x + image.w + 14.;
         let text_w = rect.x + rect.w - text_x - 12.;
@@ -6250,9 +6254,20 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
     if let Some(title) = &search.detail {
         let (label, style) = assets.fit_line(title, text(25., 550, -0.02), 900., 16.);
         out.text(label, Rect::new(126., 315., 900., 44.), style, WHITE, false);
+        if search.library_key.is_some() {
+            if search.library_offset > 0 {
+                button(out, Target::SearchSeason(-1), "‹ Previous", Rect::new(1050., 310., 230., 54.), false);
+            }
+            out.text(format!("Page {} / {}", search.library_offset / 24 + 1, search.library_total.div_ceil(24).max(1)),
+                Rect::new(1288., 322., 250., 38.), text(24., 500, 0.), WHITE, true);
+            if search.library_offset + 24 < search.library_total {
+                button(out, Target::SearchSeason(1), "Next ›", Rect::new(1550., 310., 244., 54.), false);
+            }
+        } else {
         button(out, Target::SearchSeason(-1), "‹ Season", Rect::new(1050., 310., 230., 54.), false);
         out.text(format!("Season {}",search.season.unwrap_or(0)), Rect::new(1288., 322., 250., 38.), text(24., 500, 0.), WHITE, true);
         button(out, Target::SearchSeason(1), "Season ›", Rect::new(1550., 310., 244., 54.), false);
+        }
     }
     let top = if detail { 386. } else { 320. };
     let stride = if detail { 238. } else { 262. };
@@ -6260,7 +6275,9 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
     let groups = search.groups();
     for (row, group) in groups.iter().skip(search.page).take(VIEW_ROWS).enumerate() {
         let y = top + row as f32 * stride;
-        let label = if detail { "Episodes" } else { CATEGORIES[search.rows[group[0]].category] };
+        let label = if search.library_key.is_some() { "Games" } else if detail { "Episodes" }
+            else if search.arcade_mode && search.query.is_empty() && search.rows[group[0]].category == 7 { "ROG Ally · Consoles and collections" }
+            else { CATEGORIES[search.rows[group[0]].category] };
         out.text(label, Rect::new(126., y, 1200., 36.), text(25., 550, -0.02), WHITE, false);
         let offset = search.rail_offset(group);
         let visible = search.rail_window(group);

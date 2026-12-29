@@ -3,7 +3,10 @@ use serde_json::Value;
 use std::{io::Read, sync::{Arc, Mutex, OnceLock, mpsc}, time::{Duration, Instant}};
 use crate::app_artwork::Artwork;
 
-pub const CATEGORIES: [&str; 7] = ["Movies", "Series", "Live TV", "On now", "Upcoming", "Sport", "Arcade"];
+pub const CATEGORIES: [&str; 8] = ["Movies", "Series", "Live TV", "On now", "Upcoming", "Sport", "Arcade", "ROG Ally"];
+const ALLY_CATEGORY: usize = 7;
+const ALLY_BASE: &str = "https://192.168.1.92:8767/v1";
+const ALLY_CURL: &str = "/usr/bin/curl --config /media/developer/woodruff/ally-tvbridge-v1/auth.curl --cacert /media/developer/woodruff/ally-tvbridge-v1/cert.pem --noproxy '*' --proto '=https' --max-redirs 0 --no-location --connect-timeout 4 --max-time 10 -sS";
 const PREVIEW_SIZE: usize = 3;
 pub const RAIL_SIZE: usize = 4;
 pub const VIEW_ROWS: usize = 2;
@@ -20,6 +23,10 @@ pub enum Action {
     Series(String),
     Sport(String),
     Game { path: String, core: &'static str },
+    AllyGame { id: String },
+    AllyUnavailable,
+    AllyPlatform { key: String },
+    LegacyArcade,
     Unavailable,
 }
 #[derive(Clone)]
@@ -39,11 +46,11 @@ impl Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keyboard { Query, Pair }
 #[derive(Clone)]
-enum Job { Pair, Search(String), Episodes(String), Play(Action, Option<String>), Artwork(Vec<(usize, String)>) }
-enum Reply { Partial(Vec<Item>), Rows(Vec<Item>, String, Option<Failure>), Poster(usize, Option<Arc<Artwork>>), Finished, Paired, Error(Failure), Launched }
+enum Job { Pair, Search(String, bool), AllyPlatforms, AllyLibrary(String, usize), Episodes(String), Play(Action, Option<String>), Artwork(Vec<(usize, String)>) }
+enum Reply { Library(Vec<Item>, usize, usize), Partial(Vec<Item>), Rows(Vec<Item>, String, Option<Failure>), Poster(usize, Option<Arc<Artwork>>), Finished, Paired, Error(Failure), Launched }
 #[derive(Clone, Copy)]
 #[derive(Debug)]
-enum Failure { Pair, Locked, Offline, Loading, Invalid, Arcade, ArcadeService, ArcadeAdapter, Launch, Hdmi }
+enum Failure { Pair, Locked, Offline, Loading, Invalid, Arcade, ArcadeService, ArcadeAdapter, Launch, Hdmi, AllyOffline, AllyLaunch, AllyUnconfirmed, AllyHdmi }
 impl Failure {
     fn message(self) -> &'static str {
         match self {
@@ -57,11 +64,21 @@ impl Failure {
             Self::ArcadeAdapter => "Arcade adapter failed. Check Firestick connectivity.",
             Self::Launch => "Launch was not confirmed. HDMI has not been switched.",
             Self::Hdmi => "Launch accepted, but HDMI switching failed. Select HDMI 2 manually.",
+            Self::AllyOffline => "ROG Ally unavailable. Check the Ally and TV bridge.",
+            Self::AllyLaunch => "Ally launch rejected. Close any active game and check Playnite.",
+            Self::AllyUnconfirmed => "Ally launch was not confirmed. Check HDMI 3 before retrying.",
+            Self::AllyHdmi => "Ally reported a game start. Select HDMI 3 manually if needed.",
         }
     }
 }
 
 pub struct Search {
+    pub arcade_mode: bool,
+    pub arcade_from_dock: bool,
+    pub legacy_requested: bool,
+    pub library_key: Option<String>,
+    pub library_offset: usize,
+    pub library_total: usize,
     pub query: String,
     pub draft: String,
     code: String,
@@ -78,6 +95,7 @@ pub struct Search {
     pub confirm: Option<Item>,
     pub busy: bool,
     pub launching: bool,
+    pub launching_ally: bool,
     pub status: String,
     rx: Option<mpsc::Receiver<Reply>>,
     refreshed: Instant,
@@ -88,13 +106,46 @@ pub struct Search {
 }
 impl Default for Search {
     fn default() -> Self {
-        Self { query: String::new(), draft: String::new(), code: String::new(), verified: false,
+        Self { arcade_mode: false, arcade_from_dock: false, legacy_requested: false, library_key: None, library_offset: 0, library_total: 0, query: String::new(), draft: String::new(), code: String::new(), verified: false,
             keyboard: None, rows: vec![], page: 0, offsets: [0; CATEGORIES.len()], detail: None,
-            previous_rows: vec![], previous_page: 0, previous_offsets: [0; CATEGORIES.len()], season: None, confirm: None, busy: false, launching: false,
+            previous_rows: vec![], previous_page: 0, previous_offsets: [0; CATEGORIES.len()], season: None, confirm: None, busy: false, launching: false, launching_ally: false,
             status: String::new(), rx: None, refreshed: Instant::now(), retry_after: None, pending_query: None, discard_search: false, partial_ready: false }
     }
 }
 impl Search {
+    pub fn open_mode(&mut self, arcade: bool, dock: bool) {
+        let retain_query = !arcade && !self.arcade_mode;
+        self.dismiss();
+        self.arcade_mode = arcade;
+        self.arcade_from_dock = dock;
+        self.legacy_requested = false;
+        if !retain_query { self.query.clear(); }
+        self.library_key = None;
+        self.search();
+    }
+    pub fn browse_consoles(&mut self) {
+        if self.launching { return; }
+        self.dismiss();
+        self.query.clear();
+        self.library_key = None;
+        self.search();
+    }
+    pub fn retry(&mut self) {
+        if self.busy || self.launching { return; }
+        if let Some(key) = self.library_key.clone() {
+            self.start(Job::AllyLibrary(key, self.library_offset));
+        } else { self.search(); }
+    }
+    pub fn library_page(&mut self, delta: i32) {
+        if self.busy || self.launching { return; }
+        if let Some(key) = self.library_key.clone() {
+            let next = if delta < 0 { self.library_offset.saturating_sub(24) }
+                else { self.library_offset.saturating_add(24) };
+            if next != self.library_offset && next < self.library_total {
+                self.start(Job::AllyLibrary(key, next));
+            }
+        }
+    }
     pub fn edit(&mut self, field: Keyboard) {
         self.keyboard = Some(field);
         self.draft = if field == Keyboard::Query { self.query.clone() } else { String::new() };
@@ -151,6 +202,7 @@ impl Search {
     fn queue_query(&mut self, query: String) {
         if self.launching || self.query == query { return; }
         self.query = query;
+        self.library_key = None;
         self.detail = None;
         self.previous_rows.clear();
         self.season = None;
@@ -162,7 +214,7 @@ impl Search {
         self.discard_search = self.busy;
         self.partial_ready = false;
         if !self.busy { self.rx = None; }
-        self.pending_query = (!self.query.is_empty()).then(|| Instant::now() + TYPE_DELAY);
+        self.pending_query = (self.arcade_mode || !self.query.is_empty()).then(|| Instant::now() + TYPE_DELAY);
         self.status = if self.query.is_empty() { "Search films, programmes, sport or games.".into() }
             else { "Searching…".into() };
     }
@@ -171,6 +223,7 @@ impl Search {
         self.pending_query = None;
         self.discard_search = false;
         self.detail = None;
+        self.library_key = None;
         self.previous_rows.clear();
         self.season = None;
         self.confirm = None;
@@ -179,10 +232,11 @@ impl Search {
         self.rx = None;
         self.busy = false;
         if self.query.is_empty() {
-            self.status = "Search films, programmes, sport or games.".into();
+            if self.arcade_mode { self.start(Job::AllyPlatforms); }
+            else { self.status = "Search films, programmes, sport or games.".into(); }
             return;
         }
-        self.start(Job::Search(self.query.clone()));
+        self.start(Job::Search(self.query.clone(), self.arcade_mode));
     }
     pub fn select(&mut self, index: usize) {
         if self.launching || (self.busy && !self.partial_ready) { return; }
@@ -201,6 +255,18 @@ impl Search {
         self.draft.clear();
         self.pending_query = None;
         match &item.action {
+            Action::LegacyArcade => { self.legacy_requested = true; }
+            Action::AllyPlatform { key } => {
+                self.detail = Some(item.title.clone());
+                self.library_key = Some(key.clone());
+                self.library_offset = 0;
+                self.library_total = 0;
+                self.previous_rows = std::mem::take(&mut self.rows);
+                self.previous_page = self.page;
+                self.previous_offsets = self.offsets;
+                self.reset_scroll();
+                self.start(Job::AllyLibrary(key.clone(), 0));
+            }
             Action::Series(id) => {
                 self.detail = Some(item.title.clone());
                 self.previous_rows = std::mem::take(&mut self.rows);
@@ -211,6 +277,7 @@ impl Search {
                 self.start(Job::Episodes(id.clone()));
             }
             Action::Unavailable => self.status = "No matching broadcast channel is available.".into(),
+            Action::AllyUnavailable => self.status = "This game is in the Ally library but is not installed. Launch is unavailable.".into(),
             _ => self.confirm = Some(item),
         }
     }
@@ -235,6 +302,7 @@ impl Search {
         }
         if self.confirm.take().is_some() { return true; }
         if self.detail.take().is_some() {
+            self.library_key = None;
             self.rx = None;
             self.busy = false;
             self.rows = std::mem::take(&mut self.previous_rows);
@@ -263,7 +331,11 @@ impl Search {
     }
     /// One horizontal rail per category (or per selected season).
     pub fn groups(&self) -> Vec<Vec<usize>> {
-        result_groups(&self.rows, &self.visible(), self.detail.is_some())
+        let mut groups = result_groups(&self.rows, &self.visible(), self.detail.is_some());
+        if self.arcade_mode && self.detail.is_none() {
+            groups.sort_by_key(|g| if self.rows[g[0]].category == ALLY_CATEGORY { 0 } else { 1 });
+        }
+        groups
     }
     fn reset_scroll(&mut self) {
         self.page = 0;
@@ -388,9 +460,10 @@ impl Search {
         self.busy = true;
         self.partial_ready = false;
         self.launching = matches!(&job, Job::Play(..));
-        self.status = if self.launching { "Starting on Firestick…" } else { "Searching…" }.into();
+        self.launching_ally = matches!(&job, Job::Play(Action::AllyGame { .. }, _));
+        self.status = if self.launching_ally { "Starting on ROG Ally…" } else if self.launching { "Starting on Firestick…" } else { "Searching…" }.into();
         self.refreshed = Instant::now();
-        let code = if matches!(&job, Job::Search(_)) && !self.verified {
+        let code = if matches!(&job, Job::Search(..)) && !self.verified {
             String::new()
         } else { self.code.clone() };
         let result = std::thread::Builder::new().name("woodruff-search".into()).spawn(move || {
@@ -427,6 +500,17 @@ impl Search {
                         self.partial_ready = true;
                         self.status = format!("{} results · Checking other sources…",self.rows.len());
                     }
+                }
+                Reply::Library(rows, offset, total) => {
+                    self.rx = None;
+                    self.busy = false;
+                    self.partial_ready = false;
+                    if self.discard_search { self.discard_search = false; continue; }
+                    self.rows = rows;
+                    self.library_offset = offset;
+                    self.library_total = total;
+                    self.status = format!("{} games in this collection", total);
+                    self.reset_scroll();
                 }
                 Reply::Rows(rows, status, auth_failure) => {
                     self.rx = None;
@@ -617,8 +701,25 @@ fn run(job: Job, code: &str, tx: mpsc::Sender<Reply>) {
             return;
         }
         Job::Episodes(id) => api(code,"eps",&[("id",&id)]).and_then(|v| episodes(&v,&id)),
-        Job::Search(q) => {
-            let (rows,status,auth_failure) = combined_search(code,&q,&tx);
+        Job::AllyPlatforms => {
+            let (mut rows, status) = match ally_platforms() {
+                Ok(rows) => (rows, "Choose a console or collection".into()),
+                Err(e) => (vec![], e.message().to_owned()),
+            };
+            rows.push(Item::new(6, "Fire Stick Arcade".into(), "Open existing arcade · HDMI 2".into(), Action::LegacyArcade, String::new()));
+            let _ = tx.send(Reply::Rows(rows,status,None));
+            return;
+        }
+        Job::AllyLibrary(key, offset) => {
+            let result = ally_library(&key, offset);
+            let _ = tx.send(match result {
+                Ok((rows,total)) => Reply::Library(rows,offset,total),
+                Err(e) => Reply::Error(e),
+            });
+            return;
+        }
+        Job::Search(q, arcade_only) => {
+            let (rows,status,auth_failure) = combined_search(if arcade_only { "" } else { code },&q,&tx,arcade_only);
             let _ = tx.send(Reply::Rows(rows,status,auth_failure));
             return;
         }
@@ -641,12 +742,13 @@ fn rank_rows(rows: &mut [Item], q: &str) {
     });
 }
 
-fn combined_search(code: &str, q: &str, tx: &mpsc::Sender<Reply>) -> (Vec<Item>, String, Option<Failure>) {
+fn combined_search(code: &str, q: &str, tx: &mpsc::Sender<Reply>, arcade_only: bool) -> (Vec<Item>, String, Option<Failure>) {
     std::thread::scope(|scope| {
         let games = scope.spawn(|| arcade(q));
+        let ally_games = scope.spawn(|| ally_search(q));
         let mut rows = Vec::new();
         let mut failures = Vec::new();
-        if code.is_empty() {
+        if arcade_only { /* Games only: no IPTV authentication or calls. */ } else if code.is_empty() {
             failures.push(Failure::Pair);
         } else {
             // Validate the PIN with a single request before allowing further
@@ -677,6 +779,10 @@ fn combined_search(code: &str, q: &str, tx: &mpsc::Sender<Reply>) -> (Vec<Item>,
             }
         }
         match games.join().unwrap_or(Err(Failure::Arcade)) {
+            Ok(found) => rows.extend(found),
+            Err(error) => failures.push(error),
+        }
+        match ally_games.join().unwrap_or(Err(Failure::AllyOffline)) {
             Ok(found) => rows.extend(found),
             Err(error) => failures.push(error),
         }
@@ -765,6 +871,111 @@ fn arcade(q: &str) -> Result<Vec<Item>, Failure> {
     rows.truncate(MAX_ROWS);
     Ok(rows)
 }
+fn ally_uuid(s: &str) -> bool {
+    s.len() == 36 && s.bytes().enumerate().all(|(i,b)| {
+        if matches!(i,8|13|18|23) { b == b'-' } else { b.is_ascii_hexdigit() }
+    })
+}
+fn ally_json(command: &str) -> Result<Value, Failure> {
+    let output = host(command).map_err(|_| Failure::AllyOffline)?;
+    if output.len() > LIMIT { return Err(Failure::AllyOffline); }
+    serde_json::from_str(output.trim()).map_err(|_| Failure::AllyOffline)
+}
+fn ally_rows(value: &Value) -> Result<Vec<Item>, Failure> {
+    if value.get("error").is_some() { return Err(Failure::AllyOffline); }
+    let rows = value["results"].as_array().ok_or(Failure::AllyOffline)?;
+    if rows.len() > 100 { return Err(Failure::AllyOffline); }
+    Ok(rows.iter().filter_map(|row| {
+        let gid = row["id"].as_str().filter(|s| ally_uuid(s))?.to_ascii_lowercase();
+        let title = field(row,"title");
+        if title.is_empty() { return None; }
+        let installed = row["installed"].as_bool()?;
+        let mut info: Vec<String> = row["platforms"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).map(|s| s.chars().filter(|c| !c.is_control()).take(70).collect::<String>())
+            .filter(|s| !s.is_empty()).take(2).collect();
+        let source = field(row,"source");
+        if info.is_empty() && !source.is_empty() { info.push(source); }
+        if !installed { info.push("Not installed".into()); }
+        else if row["running"].as_bool()==Some(true) || row["launching"].as_bool()==Some(true) {
+            info.push("Active".into());
+        }
+        let action = if installed { Action::AllyGame { id: gid } } else { Action::AllyUnavailable };
+        Some(Item::new(ALLY_CATEGORY,title,info.join(" · "),action,String::new()))
+    }).collect())
+}
+fn ally_search_command(q: &str) -> String {
+    format!("{ALLY_CURL} --get --data-urlencode {} {ALLY_BASE}/search",quote(&format!("q={q}")))
+}
+fn ally_search(q: &str) -> Result<Vec<Item>, Failure> {
+    if q.is_empty() || q.chars().count() > 80 || q.chars().any(char::is_control) { return Err(Failure::Invalid); }
+    ally_rows(&ally_json(&ally_search_command(q))?)
+}
+fn ally_platforms() -> Result<Vec<Item>, Failure> {
+    let v = ally_json(&format!("{ALLY_CURL} {ALLY_BASE}/platforms"))?;
+    let facets = v["facets"].as_array().ok_or(Failure::AllyOffline)?;
+    if facets.len() > 500 { return Err(Failure::Invalid); }
+    let mut rows = Vec::new();
+    for f in facets {
+        let key = f["key"].as_str().ok_or(Failure::Invalid)?;
+        let title = field(f,"title");
+        if key.chars().count()>160 || key.chars().any(char::is_control) || title.is_empty() { continue; }
+        let total = f["count"].as_u64().ok_or(Failure::Invalid)?;
+        let installed = f["installed"].as_u64().ok_or(Failure::Invalid)?;
+        if total > 50000 || installed > total { return Err(Failure::Invalid); }
+        rows.push(Item::new(ALLY_CATEGORY,title,format!("{installed} installed · {total} games"),
+            Action::AllyPlatform { key: key.to_owned() },String::new()));
+    }
+    Ok(rows)
+}
+fn ally_library(key: &str, offset: usize) -> Result<(Vec<Item>,usize), Failure> {
+    if key.chars().count()>160 || key.chars().any(char::is_control) || offset>50000 { return Err(Failure::Invalid); }
+    let v = ally_json(&format!("{ALLY_CURL} --get --data-urlencode {} --data-urlencode {} {ALLY_BASE}/library",
+        quote(&format!("key={key}")),quote(&format!("offset={offset}"))))?;
+    let total = v["total"].as_u64().filter(|x| *x<=50000).ok_or(Failure::Invalid)? as usize;
+    if v["offset"].as_u64()!=Some(offset as u64) { return Err(Failure::Invalid); }
+    let rows=ally_rows(&v)?;
+    if rows.len()>24 { return Err(Failure::Invalid); }
+    Ok((rows,total))
+}
+fn hdmi_ally() -> Result<(), Failure> {
+    let switched = host("/usr/bin/luna-send -n 1 -w 5000 luna://com.webos.applicationManager/launch '{\"id\":\"com.webos.app.hdmi3\"}'");
+    if switched.ok().and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+        .and_then(|v| v["returnValue"].as_bool()) == Some(true) { return Ok(()); }
+    // Some webOS builds switch inputs before returning the launch reply.
+    // Check the foreground input instead of assuming a blank reply is success.
+    let current = host("/usr/bin/luna-send -n 1 -w 5000 luna://com.webos.applicationManager/getForegroundAppInfo '{}'").map_err(|_| Failure::AllyHdmi)?;
+    let current: Value = serde_json::from_str(current.trim()).map_err(|_| Failure::AllyHdmi)?;
+    if current["appId"].as_str()==Some("com.webos.app.hdmi3") || current["id"].as_str()==Some("com.webos.app.hdmi3") {
+        Ok(())
+    } else { Err(Failure::AllyHdmi) }
+}
+fn ally_launch(gid: &str) -> Result<(), Failure> {
+    if !ally_uuid(gid) { return Err(Failure::AllyLaunch); }
+    // A POST is never retried: an ambiguous response can still mean a launch occurred.
+    let queued = ally_json(&format!("{ALLY_CURL} --request POST {ALLY_BASE}/launch/{gid}"))
+        .map_err(|_| Failure::AllyUnconfirmed)?;
+    if queued.get("error").is_some() { return Err(Failure::AllyLaunch); }
+    let request = queued["request"].as_str().filter(|s| ally_uuid(s)).ok_or(Failure::AllyUnconfirmed)?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut started = false;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(750));
+        let result = ally_json(&format!("{ALLY_CURL} {ALLY_BASE}/request/{request}"))
+            .map_err(|_| Failure::AllyUnconfirmed)?;
+        if result["request"].as_str() != Some(request) { return Err(Failure::AllyUnconfirmed); }
+        match result["state"].as_str() {
+            Some("pending" | "accepted") => {},
+            Some("started") => {
+                started = true;
+                // The upgraded bridge can report foreground focus separately.
+                if result["focus"].as_str()!=Some("pending") { return hdmi_ally(); }
+            }
+            Some("busy" | "rejected" | "cancelled" | "error" | "stopped") => return Err(Failure::AllyLaunch),
+            _ => return Err(Failure::AllyUnconfirmed),
+        }
+    }
+    if started { hdmi_ally() } else { Err(Failure::AllyUnconfirmed) }
+}
 fn wait_for_player(code: &str, before: &Value, expected: Option<&str>) -> Result<(), Failure> {
     for _ in 0..5 {
         std::thread::sleep(Duration::from_millis(650));
@@ -793,6 +1004,7 @@ fn launch(code: &str, action: Action, expected: Option<&str>) -> Result<(), Fail
             if result["ok"].as_bool()!=Some(true) || result["ch"].as_str().is_none_or(str::is_empty) { return Err(Failure::Launch); }
             wait_for_player(code,&before,result["ch"].as_str())?;
         }
+        Action::AllyGame {id} => return ally_launch(&id),
         Action::Game {path,core} => {
             if !matches!(game(&path).map(|g|g.action),Some(Action::Game {core:c,..}) if c==core) { return Err(Failure::Launch); }
             let command = format!("test -f {} && am start -W -n {RA}/com.retroarch.browser.retroactivity.RetroActivityFuture --es ROM {} --es LIBRETRO /data/user/0/{RA}/cores/{core}_libretro_android.so --es CONFIGFILE /storage/emulated/0/Android/data/{RA}/files/retroarch.cfg",quote(&path),quote(&path));
@@ -808,6 +1020,42 @@ fn launch(code: &str, action: Action, expected: Option<&str>) -> Result<(), Fail
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test] fn ally_results_are_isolated_and_validate_ids() {
+        let id = "1e0b2b26-3f69-443e-89db-109f98df87f1";
+        let response = json!({"results":[
+            {"id":id,"title":"Bowling","installed":true,"platforms":["Nintendo Game Boy Color"]},
+            {"id":"21a70d17-d2c9-4019-89db-c8234d4959c4","title":"Mario Kart","installed":false,"platforms":["Nintendo Switch"]},
+            {"id":"bad; command","title":"Invalid","installed":true}
+        ]});
+        let rows = ally_rows(&response).unwrap();
+        assert_eq!(rows.len(),2);
+        assert!(rows.iter().all(|r| r.category == ALLY_CATEGORY));
+        assert!(matches!(&rows[0].action,Action::AllyGame { id: value } if value==id));
+        assert!(matches!(&rows[1].action,Action::AllyUnavailable));
+        assert!(rows[1].detail.contains("Not installed"));
+        assert!(ally_rows(&json!({"error":"pairing required"})).is_err());
+        assert!(!ally_uuid("1e0b2b26-3f69-443e-89db-109f98df87f!"));
+        assert!(ally_search_command("a'b;$(id)").contains(&quote("q=a'b;$(id)")));
+    }
+    #[test] fn arcade_hub_routes_icon_and_keeps_legacy_option() {
+        use crate::state::{State, Target, Overlay};
+        let mut state=State::new(crate::model::Preferences::default());
+        state.focus=Target::DockApp("com.woodruff.arcade".into());
+        state.activate();
+        assert!(matches!(state.overlay, Some(Overlay::UniversalSearch)));
+        assert!(state.universal.arcade_mode);
+        state.universal.dismiss();
+        state.universal.rows=vec![
+            Item::new(6,"Fire Stick Arcade".into(),String::new(),Action::LegacyArcade,String::new()),
+            Item::new(7,"All Ally games".into(),String::new(),Action::AllyPlatform{key:"all".into()},String::new()),
+        ];
+        assert_eq!(state.universal.groups()[0],vec![1]);
+        state.focus=Target::SearchItem(0);
+        let effects=state.activate();
+        assert!(matches!(effects.as_slice(), [crate::state::Effect::Launch(id)] if id=="com.woodruff.arcade"));
+        assert!(state.overlay.is_none());
+        assert_eq!(state.focus,Target::DockApp("com.woodruff.arcade".into()));
+    }
     #[test] fn endpoint_shapes() {
         let v=json!({"m":[{"id":"a","t":"Movie","p":"https://example.invalid/a.jpg"}],"s":[{"id":"b","t":"Series"}],"l":[{"id":"c","t":"Channel","np":"News"}]});
         assert!(matches!(&media(&v,0).unwrap()[0].action,Action::Play{..}));
