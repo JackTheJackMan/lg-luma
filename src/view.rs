@@ -6151,9 +6151,9 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
         out.text(if ally { "Launch or switch on ROG Ally?" } else { "Launch on Firestick?" }, Rect::new(126., 304., 1668., 64.), text(38., 550, -0.02), WHITE, true);
         let (title, style) = assets.fit_line(&item.title, text(32., 500, -0.02), 1550., 18.);
         out.text(title, Rect::new(156., 390., 1608., 60.), style, WHITE, true);
-        out.text(if ally { "Save your current game first. Continue to close it normally and switch." } else { "This may replace active playback or gameplay." }, Rect::new(126., 470., 1668., 56.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
+        out.text(if ally { "The Ally will close the previous game normally. Unsaved progress may be lost." } else { "This may replace active playback or gameplay." }, Rect::new(126., 470., 1668., 56.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
         button(out, Target::SearchCancel, "Cancel", Rect::new(560., 600., 370., 74.), false);
-        button(out, Target::SearchConfirm, if ally { "Saved / Launch · HDMI 3" } else { "Launch · HDMI 2" }, Rect::new(990., 600., 370., 74.), false);
+        button(out, Target::SearchConfirm, if ally { "Switch / Launch · HDMI 3" } else { "Launch · HDMI 2" }, Rect::new(990., 600., 370., 74.), false);
         return;
     }
     if search.keyboard == Some(Keyboard::Pair) {
