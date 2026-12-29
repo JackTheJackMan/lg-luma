@@ -1,4 +1,4 @@
-//! Woodruff Home Universal Search. No credentials or catalogue are written to disk.
+//! Woodruff Home Universal Search. Only the opt-in trusted TV private key is persisted; PINs and catalogues are not.
 use serde_json::Value;
 use std::{collections::HashSet, io::Read, sync::{Arc, Mutex, OnceLock, mpsc}, time::{Duration, Instant}};
 use crate::app_artwork::Artwork;
@@ -46,8 +46,8 @@ impl Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keyboard { Query, Pair }
 #[derive(Clone)]
-enum Job { Pair, Search(String, bool), AllyPlatforms, AllyLibrary(String, usize), Episodes(String), Play(Action, Option<String>), Artwork(Vec<String>) }
-enum Reply { Library(Vec<Item>, usize, usize), Partial(Vec<Item>), Rows(Vec<Item>, String, Option<Failure>), Poster(String, Option<Arc<Artwork>>), Finished, Paired, Error(Failure), Launched }
+enum Job { Pair, Reconnect, Search(String, bool), AllyPlatforms, AllyLibrary(String, usize), Episodes(String), Play(Action, Option<String>), Artwork(Vec<String>) }
+enum Reply { Library(Vec<Item>, usize, usize), Partial(Vec<Item>), Rows(Vec<Item>, String, Option<Failure>), Poster(String, Option<Arc<Artwork>>), Finished, Paired(Option<Arc<Vec<u8>>>), Error(Failure), Launched }
 #[derive(Clone, Copy)]
 #[derive(Debug)]
 enum Failure { Pair, Locked, Offline, Loading, Invalid, Arcade, ArcadeService, ArcadeAdapter, Launch, Hdmi, AllyOffline, AllyLaunch, AllyUnconfirmed, AllyHdmi, AllySwitchBlocked }
@@ -83,6 +83,8 @@ pub struct Search {
     pub query: String,
     pub draft: String,
     code: String,
+    trusted: Option<Arc<Vec<u8>>>,
+    cache_loaded: bool,
     verified: bool,
     pub keyboard: Option<Keyboard>,
     pub rows: Vec<Item>,
@@ -110,7 +112,7 @@ pub struct Search {
 }
 impl Default for Search {
     fn default() -> Self {
-        Self { arcade_mode: false, arcade_from_dock: false, legacy_requested: false, library_key: None, library_offset: 0, library_total: 0, query: String::new(), draft: String::new(), code: String::new(), verified: false,
+        Self { arcade_mode: false, arcade_from_dock: false, legacy_requested: false, library_key: None, library_offset: 0, library_total: 0, query: String::new(), draft: String::new(), code: String::new(), trusted: None, cache_loaded: false, verified: false,
             keyboard: None, rows: vec![], page: 0, offsets: [0; CATEGORIES.len()], detail: None,
             previous_rows: vec![], previous_page: 0, previous_offsets: [0; CATEGORIES.len()], season: None, confirm: None, busy: false, launching: false, launching_ally: false,
             status: String::new(), rx: None, art_rx: None, art_attempted: HashSet::new(), refreshed: Instant::now(), retry_after: None, pending_query: None, discard_search: false, partial_ready: false }
@@ -125,7 +127,13 @@ impl Search {
         self.legacy_requested = false;
         if !retain_query { self.query.clear(); }
         self.library_key = None;
-        self.search();
+        if !arcade && !self.cache_loaded {
+            self.cache_loaded = true;
+            self.trusted = load_tv_key();
+        }
+        if !arcade && !self.verified && self.trusted.is_some() {
+            self.start(Job::Reconnect);
+        } else { self.search(); }
     }
     pub fn browse_consoles(&mut self) {
         if self.launching { return; }
@@ -138,6 +146,8 @@ impl Search {
         if self.busy || self.launching { return; }
         if let Some(key) = self.library_key.clone() {
             self.start(Job::AllyLibrary(key, self.library_offset));
+        } else if !self.arcade_mode && !self.verified && self.trusted.is_some() {
+            self.start(Job::Reconnect);
         } else { self.search(); }
     }
     pub fn library_page(&mut self, delta: i32) {
@@ -170,6 +180,7 @@ impl Search {
                         return false;
                     }
                     self.code = std::mem::take(&mut self.draft);
+                    self.trusted = None;
                     self.verified = false;
                 } else {
                     self.draft.clear();
@@ -470,7 +481,7 @@ impl Search {
         let (tx,rx) = mpsc::channel();
         self.art_rx = Some(rx);
         if std::thread::Builder::new().name("woodruff-artwork".into()).spawn(move || {
-            run(Job::Artwork(posters),"",tx);
+            run(Job::Artwork(posters),&IptvAuth::None,tx);
         }).is_err() { self.art_rx = None; }
     }
     pub fn dismiss(&mut self) {
@@ -495,9 +506,12 @@ impl Search {
         self.launching_ally = matches!(&job, Job::Play(Action::AllyGame { .. }, _));
         self.status = if self.launching_ally { "Starting on ROG Ally…" } else if self.launching { "Starting on Firestick…" } else { "Searching…" }.into();
         self.refreshed = Instant::now();
-        let code = if matches!(&job, Job::Search(..)) && !self.verified {
-            String::new()
-        } else { self.code.clone() };
+        let code = if matches!(&job, Job::Pair) {
+            IptvAuth::Pin(self.code.clone())
+        } else if matches!(&job, Job::Reconnect) || self.verified {
+            self.trusted.clone().map(IptvAuth::Trusted)
+                .unwrap_or_else(|| IptvAuth::Pin(self.code.clone()))
+        } else { IptvAuth::None };
         let result = std::thread::Builder::new().name("woodruff-search".into()).spawn(move || {
             run(job, &code, tx);
         });
@@ -561,9 +575,15 @@ impl Search {
                     self.load_artwork();
                 }
                 Reply::Poster(..) | Reply::Finished => {}, // artwork is received separately below
-                Reply::Paired => {
+                Reply::Paired(trusted) => {
                     self.rx = None; self.busy = false; self.verified = true;
+                    self.trusted = trusted;
+                    if self.trusted.is_some() { self.code.clear(); }
                     if open { self.search(); }
+                    if self.query.is_empty() {
+                        self.status = if self.trusted.is_some() { "Trusted TV connected · Search films, programmes, sport or games." }
+                            else { "Paired for this session · Allow Woodruff TV pairing on the Firestick to remember it." }.into();
+                    }
                 }
                 Reply::Launched => { self.rx = None; self.busy = false; self.launching = false; self.status.clear(); close = true; }
                 Reply::Error(error) => {
@@ -599,7 +619,7 @@ impl Search {
         (dirty, close)
     }
     fn auth_error(&mut self, error: Failure) {
-        if matches!(error, Failure::Pair | Failure::Locked) { self.code.clear(); self.verified = false; }
+        if matches!(error, Failure::Pair | Failure::Locked) { self.code.clear(); self.trusted = None; self.verified = false; }
         if matches!(error, Failure::Locked) { self.retry_after = Some(Instant::now() + Duration::from_secs(60)); }
     }
 }
@@ -619,12 +639,100 @@ fn agent(seconds: u64) -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(seconds)))
         .max_redirects(0).proxy(None).http_status_as_error(false).build().new_agent()
 }
-fn api(code: &str, endpoint: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
-    if code.len() != 4 || !code.bytes().all(|b| b.is_ascii_digit()) { return Err(Failure::Pair); }
+#[derive(Clone)]
+enum IptvAuth { None, Pin(String), Trusted(Arc<Vec<u8>>) }
+impl IptvAuth {
+    fn is_empty(&self) -> bool { matches!(self, Self::None) || matches!(self, Self::Pin(p) if p.is_empty()) }
+}
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut result = String::with_capacity(bytes.len()*2);
+    for &b in bytes { result.push(HEX[(b>>4) as usize] as char); result.push(HEX[(b&15) as usize] as char); }
+    result
+}
+fn signing_message(nonce: &str, endpoint: &str, params: &[(&str,&str)]) -> Vec<u8> {
+    use std::fmt::Write;
+    let mut params = params.to_vec();
+    params.sort_by(|a,b| a.0.cmp(b.0));
+    let mut msg = format!("woodruff-ipvio-v1\n{nonce}\n{endpoint}\n");
+    for (k,v) in params { let _ = write!(&mut msg,"{}:{}{}:{}",k.len(),k,v.len(),v); }
+    msg.into_bytes()
+}
+fn tv_key_pair(bytes: &[u8]) -> Option<ring::signature::EcdsaKeyPair> {
+    ring::signature::EcdsaKeyPair::from_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, bytes, &ring::rand::SystemRandom::new()
+    ).ok()
+}
+#[cfg(all(feature="webos", unix, not(test)))]
+fn tv_key_path() -> Option<std::path::PathBuf> {
+    Some(crate::storage::default_path(true).ok()?.parent()?.join(".woodruff-ipvio-key"))
+}
+#[cfg(all(feature="webos", unix, not(test)))]
+fn load_tv_key() -> Option<Arc<Vec<u8>>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = tv_key_path()?;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } || meta.len() > 1024 { return None; }
+    let mut bytes = Vec::new();
+    f.take(1025).read_to_end(&mut bytes).ok()?;
+    tv_key_pair(&bytes)?;
+    Some(Arc::new(bytes))
+}
+#[cfg(not(all(feature="webos", unix, not(test))))]
+fn load_tv_key() -> Option<Arc<Vec<u8>>> { None }
+#[cfg(all(feature="webos", unix, not(test)))]
+fn get_or_create_tv_key() -> Option<Arc<Vec<u8>>> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    if let Some(key) = load_tv_key() { return Some(key); }
+    let path = tv_key_path()?;
+    let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &ring::rand::SystemRandom::new()).ok()?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(&path).ok()?;
+    if file.write_all(pkcs8.as_ref()).and_then(|_| file.sync_all()).is_err() {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    Some(Arc::new(pkcs8.as_ref().to_vec()))
+}
+#[cfg(not(all(feature="webos", unix, not(test))))]
+fn get_or_create_tv_key() -> Option<Arc<Vec<u8>>> { None }
+
+fn valid_state(v: &Value) -> Result<(), Failure> {
+    if v["a"].is_boolean() && v["pl"].is_boolean() && v["t"].is_string() { Ok(()) } else { Err(Failure::Invalid) }
+}
+fn remember_tv(pin: &IptvAuth) -> Option<Arc<Vec<u8>>> {
+    use ring::signature::KeyPair;
+    let key = get_or_create_tv_key()?;
+    let public = hex_bytes(tv_key_pair(&key)?.public_key().as_ref());
+    let result = api(pin,"woodruff_enroll",&[("key",&public)]).ok()?;
+    if result["ok"].as_bool() != Some(true) { return None; }
+    valid_state(&api(&IptvAuth::Trusted(key.clone()),"state",&[]).ok()?).ok()?;
+    Some(key)
+}
+fn api(code: &IptvAuth, endpoint: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
     let agent = agent(if endpoint == "state" { 3 } else { 15 });
-    let mut request = agent.get(format!("{BASE}/api/{endpoint}")).query("code", code).header("Accept", "application/json");
+    let mut request = agent.get(format!("{BASE}/api/{endpoint}")).header("Accept", "application/json");
+    match code {
+        IptvAuth::None => return Err(Failure::Pair),
+        IptvAuth::Pin(pin) => {
+            if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) { return Err(Failure::Pair); }
+            request = request.query("code", pin.as_str());
+        }
+        IptvAuth::Trusted(key) => {
+            // Every request signs a short-lived one-use challenge and its precise action parameters.
+            let challenge = decode_json(agent.get(format!("{BASE}/api/woodruff_challenge")).header("Accept","application/json").call().map_err(|_| Failure::Offline)?)?;
+            let nonce = challenge["nonce"].as_str().filter(|n| n.len()==64 && n.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).ok_or(Failure::Pair)?;
+            let pair = tv_key_pair(key).ok_or(Failure::Pair)?;
+            let sig = pair.sign(&ring::rand::SystemRandom::new(), &signing_message(nonce,endpoint,params)).map_err(|_| Failure::Pair)?;
+            request = request.query("wr_nonce",nonce).query("wr_sig",hex_bytes(sig.as_ref()));
+        }
+    }
     for &(k,v) in params { request = request.query(k,v); }
-    let mut response = request.call().map_err(|_| Failure::Offline)?;
+    decode_json(request.call().map_err(|_| Failure::Offline)?)
+}
+fn decode_json(mut response: ureq::http::Response<ureq::Body>) -> Result<Value, Failure> {
     match response.status().as_u16() {
         403 => return Err(Failure::Pair), 429 => return Err(Failure::Locked),
         200 => {}, _ => return Err(Failure::Invalid),
@@ -743,13 +851,18 @@ fn decode_poster(url: &str, bytes: Vec<u8>) -> Option<Arc<Artwork>> {
     Some(Arc::new(Artwork { key: format!("widget-image:woodruff-poster-{:x}",hasher.finish()), pixels, backdrop: [[24,32,44];2] }))
 }
 
-fn run(job: Job, code: &str, tx: mpsc::Sender<Reply>) {
+fn run(job: Job, code: &IptvAuth, tx: mpsc::Sender<Reply>) {
     let result = match job {
-        Job::Pair => {
-            let result = api(code,"state",&[]).and_then(|v| {
-                if v["a"].is_boolean() && v["pl"].is_boolean() && v["t"].is_string() { Ok(()) } else { Err(Failure::Invalid) }
+        Job::Pair | Job::Reconnect => {
+            let result = api(code,"state",&[]).and_then(|v| valid_state(&v));
+            let _ = tx.send(match result {
+                Ok(()) => Reply::Paired(match code {
+                    IptvAuth::Trusted(key) => Some(key.clone()),
+                    IptvAuth::Pin(_) => remember_tv(code),
+                    IptvAuth::None => None,
+                }),
+                Err(e) => Reply::Error(e),
             });
-            let _ = tx.send(match result { Ok(()) => Reply::Paired, Err(e) => Reply::Error(e) });
             return;
         }
         Job::Artwork(posters) => {
@@ -781,7 +894,7 @@ fn run(job: Job, code: &str, tx: mpsc::Sender<Reply>) {
             return;
         }
         Job::Search(q, arcade_only) => {
-            let (rows,status,auth_failure) = combined_search(if arcade_only { "" } else { code },&q,&tx,arcade_only);
+            let (rows,status,auth_failure) = combined_search(if arcade_only { &IptvAuth::None } else { code },&q,&tx,arcade_only);
             let _ = tx.send(Reply::Rows(rows,status,auth_failure));
             return;
         }
@@ -804,7 +917,7 @@ fn rank_rows(rows: &mut [Item], q: &str) {
     });
 }
 
-fn combined_search(code: &str, q: &str, tx: &mpsc::Sender<Reply>, arcade_only: bool) -> (Vec<Item>, String, Option<Failure>) {
+fn combined_search(code: &IptvAuth, q: &str, tx: &mpsc::Sender<Reply>, arcade_only: bool) -> (Vec<Item>, String, Option<Failure>) {
     std::thread::scope(|scope| {
         let games = scope.spawn(|| arcade(q));
         let ally_games = scope.spawn(|| ally_search(q));
@@ -1043,7 +1156,7 @@ fn ally_launch(gid: &str) -> Result<(), Failure> {
     }
     if started { hdmi_ally() } else { Err(Failure::AllyUnconfirmed) }
 }
-fn wait_for_player(code: &str, before: &Value, expected: Option<&str>) -> Result<(), Failure> {
+fn wait_for_player(code: &IptvAuth, before: &Value, expected: Option<&str>) -> Result<(), Failure> {
     for _ in 0..5 {
         std::thread::sleep(Duration::from_millis(650));
         let current = api(code,"state",&[])?;
@@ -1057,7 +1170,7 @@ fn wait_for_player(code: &str, before: &Value, expected: Option<&str>) -> Result
     }
     Err(Failure::Launch)
 }
-fn launch(code: &str, action: Action, expected: Option<&str>) -> Result<(), Failure> {
+fn launch(code: &IptvAuth, action: Action, expected: Option<&str>) -> Result<(), Failure> {
     match action {
         Action::Play {id,season,episode} => {
             let before = api(code,"state",&[])?;
@@ -1087,6 +1200,18 @@ fn launch(code: &str, action: Action, expected: Option<&str>) -> Result<(), Fail
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test] fn trusted_signature_binds_unicode_params_and_endpoint() {
+        use ring::signature::{KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+        let rng = ring::rand::SystemRandom::new();
+        let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,&rng).unwrap();
+        let pair = tv_key_pair(doc.as_ref()).unwrap();
+        let msg = signing_message("nonce","search",&[("q","é 猫"),("a","1")]);
+        assert_eq!(msg, "woodruff-ipvio-v1\nnonce\nsearch\n1:a1:11:q6:é 猫".as_bytes());
+        let sig = pair.sign(&rng,&msg).unwrap();
+        let verifier = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1,pair.public_key().as_ref());
+        assert!(verifier.verify(&msg,sig.as_ref()).is_ok());
+        assert!(verifier.verify(&signing_message("nonce","play",&[("q","é 猫"),("a","1")]),sig.as_ref()).is_err());
+    }
     #[test] fn ally_results_are_isolated_and_validate_ids() {
         let id = "1e0b2b26-3f69-443e-89db-109f98df87f1";
         let response = json!({"results":[

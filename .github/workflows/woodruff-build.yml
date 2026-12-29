@@ -38,7 +38,7 @@ jobs:
       - name: Generate native assets
         run: pnpm assets
       - name: Universal Search contract tests
-        if: github.ref_name == 'woodruff/universal-search'
+        if: github.ref_name == 'woodruff/universal-search' || github.ref_name == 'woodruff/trusted-ipvio'
         run: cargo test --locked --bin luma universal_search::tests
       - name: Set up the webOS SDK
         run: pnpm sdk
