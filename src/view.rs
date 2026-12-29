@@ -6140,7 +6140,7 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
     out.text(if search.arcade_mode { "Woodruff Arcade" } else { "Universal Search" }, Rect::new(126., 142., 1200., 64.), text(44., 550, -0.04), WHITE, false);
     if search.launching {
         let (heading, note) = if search.launching_ally {
-            ("Starting on ROG Ally…", "HDMI 3 will open only after the game starts.")
+            ("Starting or switching game…", "Wait for the previous game to close and the new one to start.")
         } else { ("Starting on Firestick…", "HDMI 2 will open only after the launch is accepted.") };
         out.text(heading, Rect::new(126., 380., 1668., 65.), text(38., 500, -0.02), WHITE, true);
         out.text(note, Rect::new(126., 458., 1668., 50.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
@@ -6148,12 +6148,12 @@ fn universal_search(out: &mut Scene, state: &State, assets: &Assets) {
     }
     if let Some(item) = &search.confirm {
         let ally = matches!(&item.action, crate::universal_search::Action::AllyGame { .. });
-        out.text(if ally { "Launch on ROG Ally?" } else { "Launch on Firestick?" }, Rect::new(126., 304., 1668., 64.), text(38., 550, -0.02), WHITE, true);
+        out.text(if ally { "Launch or switch on ROG Ally?" } else { "Launch on Firestick?" }, Rect::new(126., 304., 1668., 64.), text(38., 550, -0.02), WHITE, true);
         let (title, style) = assets.fit_line(&item.title, text(32., 500, -0.02), 1550., 18.);
         out.text(title, Rect::new(156., 390., 1608., 60.), style, WHITE, true);
-        out.text(if ally { "An existing Ally game must be closed first." } else { "This may replace active playback or gameplay." }, Rect::new(126., 470., 1668., 56.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
+        out.text(if ally { "Save your current game first. Continue to close it normally and switch." } else { "This may replace active playback or gameplay." }, Rect::new(126., 470., 1668., 56.), text(25., 400, 0.), c(0xd0ddeb, 1.), true);
         button(out, Target::SearchCancel, "Cancel", Rect::new(560., 600., 370., 74.), false);
-        button(out, Target::SearchConfirm, if ally { "Launch · HDMI 3" } else { "Launch · HDMI 2" }, Rect::new(990., 600., 370., 74.), false);
+        button(out, Target::SearchConfirm, if ally { "Saved / Launch · HDMI 3" } else { "Launch · HDMI 2" }, Rect::new(990., 600., 370., 74.), false);
         return;
     }
     if search.keyboard == Some(Keyboard::Pair) {

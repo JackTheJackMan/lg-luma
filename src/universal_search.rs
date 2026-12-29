@@ -50,7 +50,7 @@ enum Job { Pair, Search(String, bool), AllyPlatforms, AllyLibrary(String, usize)
 enum Reply { Library(Vec<Item>, usize, usize), Partial(Vec<Item>), Rows(Vec<Item>, String, Option<Failure>), Poster(usize, Option<Arc<Artwork>>), Finished, Paired, Error(Failure), Launched }
 #[derive(Clone, Copy)]
 #[derive(Debug)]
-enum Failure { Pair, Locked, Offline, Loading, Invalid, Arcade, ArcadeService, ArcadeAdapter, Launch, Hdmi, AllyOffline, AllyLaunch, AllyUnconfirmed, AllyHdmi }
+enum Failure { Pair, Locked, Offline, Loading, Invalid, Arcade, ArcadeService, ArcadeAdapter, Launch, Hdmi, AllyOffline, AllyLaunch, AllyUnconfirmed, AllyHdmi, AllySwitchBlocked }
 impl Failure {
     fn message(self) -> &'static str {
         match self {
@@ -67,6 +67,7 @@ impl Failure {
             Self::AllyOffline => "ROG Ally unavailable. Check the Ally and TV bridge.",
             Self::AllyLaunch => "Ally launch rejected. Close any active game and check Playnite.",
             Self::AllyUnconfirmed => "Ally launch was not confirmed. Check HDMI 3 before retrying.",
+            Self::AllySwitchBlocked => "Switch stopped safely. Save and close the current game, then retry.",
             Self::AllyHdmi => "Ally reported a game start. Select HDMI 3 manually if needed.",
         }
     }
@@ -662,6 +663,23 @@ fn episodes(v: &Value, series: &str) -> Result<Vec<Item>, Failure> {
 }
 
 fn poster(url: &str) -> Option<Arc<Artwork>> {
+    if let Some(id) = url.strip_prefix("ally-cover:") {
+        if !ally_uuid(id) { return None; }
+        static COVERS: OnceLock<Mutex<std::collections::HashMap<String, Arc<Artwork>>>> = OnceLock::new();
+        let cache = COVERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Some(art) = cache.lock().ok()?.get(id).cloned() { return Some(art); }
+        let v=ally_json(&format!("{ALLY_CURL} {ALLY_BASE}/artwork/{id}")).ok()?;
+        if v["id"].as_str()!=Some(id) { return None; }
+        use base64::Engine;
+        let encoded=v["jpeg"].as_str()?;
+        if encoded.len()>400000 { return None; }
+        let bytes=base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+        let art=decode_poster(url,bytes)?;
+        let mut cache=cache.lock().ok()?;
+        if cache.len()>=96 { cache.clear(); }
+        cache.insert(id.to_owned(),art.clone());
+        return Some(art);
+    }
     // No pairing code is ever attached to an artwork request, and redirects are disabled.
     let uri: ureq::http::Uri = url.parse().ok()?;
     if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority()?.as_str().contains('@') { return None; }
@@ -670,6 +688,9 @@ fn poster(url: &str) -> Option<Arc<Artwork>> {
     let mut bytes = vec![];
     response.body_mut().as_reader().take(LIMIT as u64 + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() > LIMIT { return None; }
+    decode_poster(url,bytes)
+}
+fn decode_poster(url: &str, bytes: Vec<u8>) -> Option<Arc<Artwork>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(2048); limits.max_image_height = Some(2048); limits.max_alloc = Some(32 * 1024 * 1024);
@@ -899,8 +920,9 @@ fn ally_rows(value: &Value) -> Result<Vec<Item>, Failure> {
         else if row["running"].as_bool()==Some(true) || row["launching"].as_bool()==Some(true) {
             info.push("Active".into());
         }
+        let poster=if row["artwork"].as_bool()==Some(true) { format!("ally-cover:{gid}") } else { String::new() };
         let action = if installed { Action::AllyGame { id: gid } } else { Action::AllyUnavailable };
-        Some(Item::new(ALLY_CATEGORY,title,info.join(" · "),action,String::new()))
+        Some(Item::new(ALLY_CATEGORY,title,info.join(" · "),action,poster))
     }).collect())
 }
 fn ally_search_command(q: &str) -> String {
@@ -952,11 +974,14 @@ fn hdmi_ally() -> Result<(), Failure> {
 fn ally_launch(gid: &str) -> Result<(), Failure> {
     if !ally_uuid(gid) { return Err(Failure::AllyLaunch); }
     // A POST is never retried: an ambiguous response can still mean a launch occurred.
-    let queued = ally_json(&format!("{ALLY_CURL} --request POST {ALLY_BASE}/launch/{gid}"))
+    let state = ally_json(&format!("{ALLY_CURL} {ALLY_BASE}/state"))?;
+    let endpoint = if state["version"].as_u64().unwrap_or(0)>=3 { "switch" } else { "launch" };
+    let queued = ally_json(&format!("{ALLY_CURL} --request POST {ALLY_BASE}/{endpoint}/{gid}"))
         .map_err(|_| Failure::AllyUnconfirmed)?;
+    if queued["error"].as_str()==Some("switch requires manual close") { return Err(Failure::AllySwitchBlocked); }
     if queued.get("error").is_some() { return Err(Failure::AllyLaunch); }
     let request = queued["request"].as_str().filter(|s| ally_uuid(s)).ok_or(Failure::AllyUnconfirmed)?;
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(100);
     let mut started = false;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(750));
@@ -964,7 +989,8 @@ fn ally_launch(gid: &str) -> Result<(), Failure> {
             .map_err(|_| Failure::AllyUnconfirmed)?;
         if result["request"].as_str() != Some(request) { return Err(Failure::AllyUnconfirmed); }
         match result["state"].as_str() {
-            Some("pending" | "accepted") => {},
+            Some("pending" | "accepted" | "switching") => {},
+            Some("switchblocked") => return Err(Failure::AllySwitchBlocked),
             Some("started") => {
                 started = true;
                 // The upgraded bridge can report foreground focus separately.
@@ -1033,6 +1059,8 @@ mod tests {
         assert!(matches!(&rows[0].action,Action::AllyGame { id: value } if value==id));
         assert!(matches!(&rows[1].action,Action::AllyUnavailable));
         assert!(rows[1].detail.contains("Not installed"));
+        let art=ally_rows(&json!({"results":[{"id":id,"title":"Cover test","installed":true,"artwork":true}]})).unwrap();
+        assert_eq!(art[0].poster,format!("ally-cover:{id}"));
         assert!(ally_rows(&json!({"error":"pairing required"})).is_err());
         assert!(!ally_uuid("1e0b2b26-3f69-443e-89db-109f98df87f!"));
         assert!(ally_search_command("a'b;$(id)").contains(&quote("q=a'b;$(id)")));
